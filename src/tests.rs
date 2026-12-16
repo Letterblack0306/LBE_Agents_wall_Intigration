@@ -2330,6 +2330,76 @@ fn evidence_and_receipt_panels_project_registered_execution_references() {
 }
 
 #[test]
+fn user_command_execution_completion_releases_the_composer() {
+    // /open (workspace.read) is a complete single operation: once its
+    // ExecutionCompleted receipt arrives the composer must leave Running,
+    // exactly as workspace.list already did, or no further command can be
+    // typed after viewing a file.
+    let mut app = App::default();
+    app.reduce_lbe_event(LbeEvent::ExecutionStarted {
+        execution_id: "exec_tui.workspace.read:sess-1:1".to_owned(),
+    });
+    app.reduce_lbe_event(LbeEvent::ToolRequested {
+        execution_id: "exec_tui.workspace.read:sess-1:1".to_owned(),
+        tool_call_id: "tool_tui.workspace.read:sess-1:1".to_owned(),
+        tool_name: "workspace.read".to_owned(),
+        input_summary: "probe.txt".to_owned(),
+        risk: crate::events::ToolRisk::ReadOnly,
+    });
+    assert_eq!(app.phase, Phase::Running);
+    app.reduce_lbe_event(LbeEvent::ExecutionCompleted {
+        execution_id: "exec_tui.workspace.read:sess-1:1".to_owned(),
+        receipt_id: Some("receipt-read-1".to_owned()),
+    });
+    assert_eq!(app.phase, Phase::Welcome);
+    assert!(app.active_execution_id.is_none());
+
+    // An agent-turn style execution must not be released early by a tool
+    // completion: the turn only ends through its completion events.
+    let mut turn_app = App::default();
+    turn_app.reduce_lbe_event(LbeEvent::ExecutionStarted {
+        execution_id: "exec_turn_1".to_owned(),
+    });
+    turn_app.reduce_lbe_event(LbeEvent::ToolRequested {
+        execution_id: "exec_turn_1".to_owned(),
+        tool_call_id: "tool_turn_1".to_owned(),
+        tool_name: "workspace.inspect".to_owned(),
+        input_summary: "workspace".to_owned(),
+        risk: crate::events::ToolRisk::ReadOnly,
+    });
+    turn_app.reduce_lbe_event(LbeEvent::ExecutionCompleted {
+        execution_id: "exec_turn_1".to_owned(),
+        receipt_id: Some("receipt-turn-1".to_owned()),
+    });
+    assert_eq!(turn_app.phase, Phase::Running);
+    assert_eq!(turn_app.active_execution_id.as_deref(), Some("exec_turn_1"));
+}
+
+#[test]
+fn user_command_tool_failure_releases_the_composer_for_retry() {
+    // A failed /patch emits ToolFailed with no ExecutionCompleted; the
+    // composer must still be released so the user can correct and retry.
+    let mut app = App::default();
+    app.reduce_lbe_event(LbeEvent::ExecutionStarted {
+        execution_id: "exec_tui.workspace.patch:sess-1:2".to_owned(),
+    });
+    app.reduce_lbe_event(LbeEvent::ToolRequested {
+        execution_id: "exec_tui.workspace.patch:sess-1:2".to_owned(),
+        tool_call_id: "tool_tui.workspace.patch:sess-1:2".to_owned(),
+        tool_name: "workspace.patch".to_owned(),
+        input_summary: "probe.txt".to_owned(),
+        risk: crate::events::ToolRisk::Governed,
+    });
+    app.reduce_lbe_event(LbeEvent::ToolFailed {
+        execution_id: "exec_tui.workspace.patch:sess-1:2".to_owned(),
+        tool_call_id: "tool_tui.workspace.patch:sess-1:2".to_owned(),
+        message: "expected_sha256 does not match target".to_owned(),
+    });
+    assert_eq!(app.phase, Phase::Welcome);
+    assert!(app.active_execution_id.is_none());
+}
+
+#[test]
 fn conversational_tool_receipt_projects_structured_identity_and_provenance() {
     let mut app = App::default();
     app.snapshot.session_id = Some("sess-conversation".to_owned());

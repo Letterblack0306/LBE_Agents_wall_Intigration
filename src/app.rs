@@ -1819,6 +1819,23 @@ impl App {
                 self.last_tool_state = Some("FAILED".to_owned());
                 self.transcript
                     .push(format!("TOOL  FAILED · {tool_call_id} · {message}"));
+                // A failed single-operation user command emits no
+                // ExecutionCompleted; release the composer the same way so
+                // the user can retry instead of being locked in Running.
+                if matches!(
+                    self.last_tool_name.as_deref(),
+                    Some(
+                        "workspace.list"
+                            | "workspace.read"
+                            | "workspace.glob"
+                            | "workspace.search"
+                            | "workspace.patch"
+                            | "process.run_registered"
+                    )
+                ) {
+                    self.active_execution_id = None;
+                    self.phase = Phase::Welcome;
+                }
             }
             LbeEvent::ExecutionStarted { execution_id } => {
                 if self.active_execution_id.is_some() {
@@ -1858,11 +1875,24 @@ impl App {
                 self.transcript.push(format!(
                     "EXECUTION  completed · {execution_id} · receipt {receipt}"
                 ));
-                // The startup workspace projection is a complete read-only
-                // operation, not an active agent turn. Release the composer
-                // once its authoritative receipt has arrived so the first
-                // user prompt can enter the real LBE turn path.
-                if self.last_tool_name.as_deref() == Some("workspace.list") {
+                // Single-operation user commands (the startup workspace
+                // projection and the /open, /glob, /search, /patch and /run
+                // commands) are complete operations, not active agent turns.
+                // Release the composer once their authoritative receipt has
+                // arrived so the next prompt can enter the real LBE turn
+                // path. Agent-turn executions surface completion through
+                // ConversationalTurnCompleted/LbeCompletionAccepted instead.
+                if matches!(
+                    self.last_tool_name.as_deref(),
+                    Some(
+                        "workspace.list"
+                            | "workspace.read"
+                            | "workspace.glob"
+                            | "workspace.search"
+                            | "workspace.patch"
+                            | "process.run_registered"
+                    )
+                ) {
                     self.active_execution_id = None;
                     self.phase = Phase::Welcome;
                 }
