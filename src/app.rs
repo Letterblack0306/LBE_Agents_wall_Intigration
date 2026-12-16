@@ -135,6 +135,14 @@ pub(crate) struct PendingPatch {
     /// `AuthorizationResolved` with no preceding `AuthorizationRequired`,
     /// so this flag is what proves the verdict answers our request.
     pub(crate) authorization_requested: bool,
+    /// True once the authorized payload has been submitted and no newer
+    /// authorization event has reopened it. The payload is RETAINED (not
+    /// consumed) on submit because the wall's two-phase write protocol can
+    /// escalate the first attempt: `AuthorizationRequired` clears this flag
+    /// so the approval can resubmit the identical payload, and only a
+    /// terminal outcome (`WorkspacePatchReady`, tool failure, rejection,
+    /// dismiss) drops the pending patch.
+    pub(crate) submitted: bool,
     pub(crate) path: String,
     pub(crate) expected_sha256: String,
     pub(crate) content: String,
@@ -489,6 +497,7 @@ impl App {
                     operation_id: None,
                     approval_id: None,
                     authorization_requested: true,
+                    submitted: false,
                     path: path.clone(),
                     expected_sha256: expected_sha256.clone(),
                     content: replacement_content.clone(),
@@ -1168,6 +1177,8 @@ impl App {
                 ));
             }
             LbeEvent::WorkspacePatchReady { patch } => {
+                // Terminal success: the retained payload has executed.
+                self.pending_patch = None;
                 self.record_audit_file(patch.path.clone());
                 self.workspace_patch = Some(patch.clone());
                 if let Some(reference) = patch.evidence_ref.clone() {
@@ -1697,6 +1708,10 @@ impl App {
                     pending_patch.operation_id = Some(operation_id.clone());
                     pending_patch.approval_id = Some(approval_id.clone());
                     pending_patch.authorization_requested = false;
+                    // The submission this approval gates has not executed
+                    // yet (or escalated and awaits this approval); allow
+                    // continue_authorized_patch to (re)submit after ALLOW.
+                    pending_patch.submitted = false;
                 }
                 self.last_authorization_operation_id = Some(operation_id.clone());
                 self.last_authorization_approval_id = Some(approval_id.clone());
@@ -1864,6 +1879,11 @@ impl App {
                             | "process.run_registered"
                     )
                 ) {
+                    if self.last_tool_name.as_deref() == Some("workspace.patch") {
+                        // Terminal failure of the governed patch: drop the
+                        // retained payload so a corrected /patch starts fresh.
+                        self.pending_patch = None;
+                    }
                     self.active_execution_id = None;
                     self.phase = Phase::Welcome;
                 }
@@ -1924,6 +1944,10 @@ impl App {
                             | "process.run_registered"
                     )
                 ) {
+                    if self.last_tool_name.as_deref() == Some("workspace.patch") {
+                        // Terminal success: drop the retained payload.
+                        self.pending_patch = None;
+                    }
                     self.active_execution_id = None;
                     self.phase = Phase::Welcome;
                 }
@@ -2157,28 +2181,42 @@ impl App {
         wrapper: &mut (impl LbeWrapper + ?Sized),
         now: Instant,
     ) {
-        let Some(pending_patch) = self.pending_patch.take() else {
-            return;
-        };
-        if self.last_authorization_verdict.as_deref() != Some("ALLOW")
-            || pending_patch.operation_id.as_deref()
-                != self.last_authorization_operation_id.as_deref()
-            || pending_patch.approval_id.as_deref()
-                != self.last_authorization_approval_id.as_deref()
-        {
-            self.pending_patch = Some(pending_patch);
+        if self.last_authorization_verdict.as_deref() != Some("ALLOW") {
             return;
         }
+        let authorized_operation_id = self.last_authorization_operation_id.clone();
+        let authorized_approval_id = self.last_authorization_approval_id.clone();
+        // Retain the payload until a terminal outcome: the first submission
+        // may escalate at the wall, and the approval for that escalation
+        // clears `submitted` so this same payload is resubmitted exactly
+        // once per authorization. The `submitted` flag keeps the
+        // every-loop call from duplicate submissions in between.
+        let Some((path, content, expected_sha256)) = (|| {
+            let pending_patch = self.pending_patch.as_mut()?;
+            if pending_patch.submitted
+                || pending_patch.operation_id.as_deref() != authorized_operation_id.as_deref()
+                || pending_patch.approval_id.as_deref() != authorized_approval_id.as_deref()
+            {
+                return None;
+            }
+            pending_patch.submitted = true;
+            Some((
+                pending_patch.path.clone(),
+                pending_patch.content.clone(),
+                pending_patch.expected_sha256.clone(),
+            ))
+        })() else {
+            return;
+        };
         self.phase = Phase::Running;
         self.transcript.push(format!(
-            "PATCH  AUTHORIZED — SUBMITTING · {} through Agent Wall",
-            pending_patch.path
+            "PATCH  AUTHORIZED — SUBMITTING · {path} through Agent Wall"
         ));
         self.apply_wrapper_result(wrapper.submit(
             UserRequest::PatchWorkspace {
-                path: pending_patch.path,
-                content: pending_patch.content,
-                expected_sha256: pending_patch.expected_sha256,
+                path,
+                content,
+                expected_sha256,
             },
             now,
         ));

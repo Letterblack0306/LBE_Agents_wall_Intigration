@@ -1688,8 +1688,24 @@ fn allowed_patch_submits_the_retained_payload_exactly_once() {
         Some(UserRequest::PatchWorkspace { path, content, expected_sha256 })
             if path == "file.txt" && content == "replacement" && expected_sha256 == "expected"
     ));
-    assert!(app.pending_patch.is_none());
+    // The payload is retained until the terminal patch outcome so a
+    // wall escalation can resubmit it; WorkspacePatchReady drops it.
+    assert!(app.pending_patch.is_some());
     assert_eq!(app.phase, Phase::Running);
+    app.reduce_lbe_event(LbeEvent::WorkspacePatchReady {
+        patch: WorkspacePatch {
+            path: "file.txt".to_owned(),
+            created: false,
+            updated: true,
+            bytes: 11,
+            before_sha256: "expected".to_owned(),
+            sha256: "after".to_owned(),
+            patch: "diff".to_owned(),
+            evidence_ref: None,
+            receipt_id: "receipt-1".to_owned(),
+        },
+    });
+    assert!(app.pending_patch.is_none());
 }
 
 #[test]
@@ -1722,8 +1738,24 @@ fn directly_allowed_patch_submits_without_authorization_required() {
         Some(UserRequest::PatchWorkspace { path, content, expected_sha256 })
             if path == "file.txt" && content == "replacement" && expected_sha256 == "expected"
     ));
-    assert!(app.pending_patch.is_none());
+    // The payload is retained until the terminal patch outcome so a
+    // wall escalation can resubmit it; WorkspacePatchReady drops it.
+    assert!(app.pending_patch.is_some());
     assert_eq!(app.phase, Phase::Running);
+    app.reduce_lbe_event(LbeEvent::WorkspacePatchReady {
+        patch: WorkspacePatch {
+            path: "file.txt".to_owned(),
+            created: false,
+            updated: true,
+            bytes: 11,
+            before_sha256: "expected".to_owned(),
+            sha256: "after".to_owned(),
+            patch: "diff".to_owned(),
+            evidence_ref: None,
+            receipt_id: "receipt-1".to_owned(),
+        },
+    });
+    assert!(app.pending_patch.is_none());
 }
 
 #[test]
@@ -1747,6 +1779,71 @@ fn directly_denied_patch_clears_review_without_submitting() {
     assert_eq!(wrapper.requests.len(), 1);
     assert!(app.pending_patch.is_none());
     assert_eq!(app.phase, Phase::Rejected);
+}
+
+#[test]
+fn escalated_patch_approval_releases_the_retained_payload_for_retry() {
+    // Full installed sequence: the pre-authorization evaluate answers ALLOW
+    // directly (approval_id ""), the first patch attempt then escalates at
+    // the wall with an operation-bound approval, the user approves that
+    // (AuthorizationResolved with the patch operation's IDs), and only then
+    // may the retained payload be resubmitted — exactly once.
+    let mut app = App::default();
+    let mut wrapper = RecordingWrapper::new();
+    app.handle_command("/patch file.txt expected replacement", &mut wrapper);
+    app.submit_or_approve(&mut wrapper, Instant::now());
+    app.reduce_lbe_event(LbeEvent::AuthorizationResolved {
+        operation_id: "tui.authorization:sess-1:1".to_owned(),
+        approval_id: String::new(),
+        verdict: "ALLOW".to_owned(),
+        rationale: "already authorized".to_owned(),
+    });
+    app.continue_authorized_patch(&mut wrapper, Instant::now());
+    assert_eq!(wrapper.requests.len(), 2);
+
+    app.reduce_lbe_event(LbeEvent::AuthorizationRequired {
+        operation_id: "tui.workspace.patch:sess-1:2".to_owned(),
+        approval_id: "approval-patch-op".to_owned(),
+        capability: "modify".to_owned(),
+        rationale: "Writable operation requires explicit Agent Wall approval.".to_owned(),
+    });
+    app.continue_authorized_patch(&mut wrapper, Instant::now());
+    assert_eq!(wrapper.requests.len(), 2);
+    assert!(app.pending_patch.is_some());
+
+    app.reduce_lbe_event(LbeEvent::AuthorizationResolved {
+        operation_id: "tui.workspace.patch:sess-1:2".to_owned(),
+        approval_id: "approval-patch-op".to_owned(),
+        verdict: "ALLOW".to_owned(),
+        rationale: "explicit approval".to_owned(),
+    });
+    app.continue_authorized_patch(&mut wrapper, Instant::now());
+    app.continue_authorized_patch(&mut wrapper, Instant::now());
+
+    assert_eq!(wrapper.requests.len(), 3);
+    assert!(matches!(
+        wrapper.requests.get(2),
+        Some(UserRequest::PatchWorkspace { path, content, expected_sha256 })
+            if path == "file.txt" && content == "replacement" && expected_sha256 == "expected"
+    ));
+    // The payload is retained until the terminal patch outcome so a
+    // wall escalation can resubmit it; WorkspacePatchReady drops it.
+    assert!(app.pending_patch.is_some());
+    assert_eq!(app.phase, Phase::Running);
+    app.reduce_lbe_event(LbeEvent::WorkspacePatchReady {
+        patch: WorkspacePatch {
+            path: "file.txt".to_owned(),
+            created: false,
+            updated: true,
+            bytes: 11,
+            before_sha256: "expected".to_owned(),
+            sha256: "after".to_owned(),
+            patch: "diff".to_owned(),
+            evidence_ref: None,
+            receipt_id: "receipt-1".to_owned(),
+        },
+    });
+    assert!(app.pending_patch.is_none());
 }
 
 #[test]

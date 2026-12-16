@@ -1618,6 +1618,14 @@ pub(crate) struct RealLbeWrapper {
     session_id: Option<String>,
     task_id: Option<String>,
     pending_authorization: Option<(String, String, String)>,
+    /// A `workspace.patch` operation the wall escalated for explicit
+    /// approval: `(operation_id, path, content, expected_sha256)`. The wall
+    /// persists the operation as `pending` on the first attempt and only
+    /// executes the identical retry (same operation ID and fingerprint)
+    /// after the approval is resolved `approved`. Cleared when the retry
+    /// is consumed, when the resolution is not ALLOW, or when a different
+    /// patch payload is submitted.
+    patch_retry_operation: Option<(String, String, String, String)>,
     pending_events: VecDeque<LbeEvent>,
 }
 
@@ -1896,6 +1904,7 @@ impl RealLbeWrapper {
             session_id,
             task_id,
             pending_authorization: None,
+            patch_retry_operation: None,
             pending_events: VecDeque::new(),
         }
     }
@@ -4092,11 +4101,24 @@ impl RealLbeWrapper {
             .target_workspace
             .clone()
             .ok_or_else(|| LbeError::new("LBE_TARGET_WORKSPACE is not configured"))?;
-        let operation_id = format!(
-            "tui.workspace.patch:{}:{}",
-            session_id,
-            next_real_operation_ordinal()
-        );
+        // An escalated patch retry must reuse the persisted operation ID
+        // (and the identical payload its fingerprint binds); a stale retry
+        // slot for a different payload is dropped and a fresh operation
+        // allocated.
+        let operation_id = match self.patch_retry_operation.take() {
+            Some((retry_id, retry_path, retry_content, retry_sha))
+                if retry_path == path
+                    && retry_content == content
+                    && retry_sha == expected_sha256 =>
+            {
+                retry_id
+            }
+            _ => format!(
+                "tui.workspace.patch:{}:{}",
+                session_id,
+                next_real_operation_ordinal()
+            ),
+        };
         let execution_id = format!("exec_{operation_id}");
         let tool_call_id = format!("tool_{operation_id}");
         let python = std::env::var_os("LBE_WALL_PYTHON")
@@ -4194,6 +4216,50 @@ impl RealLbeWrapper {
                 execution_id,
                 receipt_id: Some(receipt_id),
             });
+        } else if status == "ESCALATED" {
+            // Two-phase governed write: the wall persisted this exact
+            // operation as pending and requires explicit approval before
+            // executing. Register the operation-bound approval so the
+            // user's Approve resolves it, then surface AuthorizationRequired;
+            // the authorized retry reuses this operation ID (see
+            // patch_retry_operation) and the wall executes it.
+            let approval_id = payload
+                .get("approval_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    LbeError::new("workspace.patch escalated without an approval ID")
+                })?;
+            let rationale = payload
+                .get("error_message")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    payload
+                        .get("authorization")
+                        .and_then(|authorization| authorization.get("rationale"))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .unwrap_or("Writable operation requires explicit Agent Wall approval.")
+                .to_owned();
+            self.pending_authorization = Some((
+                operation_id.clone(),
+                approval_id.clone(),
+                "modify".to_owned(),
+            ));
+            self.patch_retry_operation = Some((
+                operation_id.clone(),
+                path.to_owned(),
+                content.to_owned(),
+                expected_sha256.to_owned(),
+            ));
+            self.pending_events
+                .push_back(LbeEvent::AuthorizationRequired {
+                    operation_id,
+                    approval_id,
+                    capability: "modify".to_owned(),
+                    rationale,
+                });
         } else {
             let message = payload
                 .get("error_message")
@@ -4557,6 +4623,17 @@ impl RealLbeWrapper {
             .unwrap_or("authorization resolution did not provide a rationale")
             .to_owned();
         self.pending_authorization = None;
+        if verdict != "ALLOW" {
+            // A rejected/denied resolution retires any escalated patch
+            // operation awaiting retry under the same operation ID.
+            let retire_retry = matches!(
+                &self.patch_retry_operation,
+                Some((retry_id, ..)) if *retry_id == operation_id
+            );
+            if retire_retry {
+                self.patch_retry_operation = None;
+            }
+        }
         self.pending_events
             .push_back(LbeEvent::AuthorizationResolved {
                 operation_id,
