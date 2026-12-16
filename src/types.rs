@@ -98,15 +98,15 @@ pub(crate) struct Palette {
 }
 
 pub(crate) const PALETTE: Palette = Palette {
-    bg: Color::Rgb(13, 15, 18),
-    ink: Color::Rgb(232, 235, 239),
-    muted: Color::Rgb(139, 146, 156),
-    faint: Color::Rgb(92, 98, 107),
-    line: Color::Rgb(43, 48, 56),
+    bg: Color::Rgb(13, 14, 18),
+    ink: Color::Rgb(232, 237, 242),
+    muted: Color::Rgb(170, 179, 192),
+    faint: Color::Rgb(107, 114, 128),
+    line: Color::Rgb(55, 65, 81),
     red: Color::Rgb(217, 74, 74),
     green: Color::Rgb(79, 209, 139),
     amber: Color::Rgb(224, 168, 79),
-    logo_outer: Color::Rgb(55, 65, 81),
+    logo_outer: Color::Rgb(232, 237, 242),
 };
 
 // ---------------------------------------------------------------------------

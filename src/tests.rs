@@ -3181,12 +3181,16 @@ fn welcome_frame_prioritizes_home_controls_at_80_by_24() {
         .iter()
         .map(|cell| cell.symbol())
         .collect::<String>();
-    assert!(rendered.contains("LETTERBLACK ENGINE"));
-    assert!(rendered.contains("○ MOCK / NOT CONNECTED"));
-    assert!(rendered.contains("UI CONTRACT PREVIEW"));
-    assert!(!rendered.contains("runtime connected"));
-    assert!(rendered.contains("? for shortcuts"));
-    assert!(rendered.contains("Runtime"));
+    assert!(rendered.contains("AGENT WALL"));
+    assert!(rendered.contains("Start a session"));
+    assert!(rendered.contains("MOCK / NOT CONNECTED"));
+    assert!(!rendered.contains("LETTERBLACK ENGINE"));
+    assert!(!rendered.contains("UI CONTRACT PREVIEW"));
+    assert!(rendered.contains("Type a prompt or open the command palette"));
+    assert!(rendered.contains("Submit"));
+    assert!(rendered.contains("Git:"));
+    assert!(rendered.contains("Boundary: ACTIVE"));
+    assert!(rendered.contains("Runtime:"));
     assert!(rendered.contains("Provider"));
     assert!(rendered.contains("Model"));
     assert!(rendered.contains("Workspace"));
@@ -3243,8 +3247,9 @@ fn compact_frame_keeps_the_workflow_usable_at_60_by_18() {
         .iter()
         .map(|cell| cell.symbol())
         .collect::<String>();
-    assert!(rendered.contains("LETTERBLACK ENGINE"));
-    assert!(rendered.contains("Enter submit"));
+    assert!(rendered.contains("AGENT WALL"));
+    assert!(rendered.contains("Type a prompt"));
+    assert!(rendered.contains("Submit"));
     assert!(!rendered.contains("LBE terminal needs at least"));
 }
 
@@ -3262,8 +3267,62 @@ fn compact_height_keeps_the_workflow_usable_at_80_by_18() {
         .iter()
         .map(|cell| cell.symbol())
         .collect::<String>();
-    assert!(rendered.contains("Enter submit"));
+    assert!(rendered.contains("Submit"));
     assert!(!rendered.contains("LBE terminal needs at least"));
+}
+
+#[test]
+fn wide_frame_renders_the_designed_three_column_shell() {
+    let backend = TestBackend::new(160, 45);
+    let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+    let mut app = App::default();
+    terminal
+        .draw(|frame| draw(frame, &app))
+        .expect("wide frame should render");
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains("LOCKSTEP"));
+    assert!(rendered.contains("BOUNDARY"));
+    assert!(rendered.contains("ENGINE"));
+    assert!(rendered.contains("WORKSPACE"));
+    assert!(rendered.contains("PROVIDER / MODEL"));
+    assert!(rendered.contains("AUTHORITY"));
+    assert!(rendered.contains("SHORTCUTS"));
+    assert!(rendered.contains("Ctrl+K"));
+    assert!(rendered.contains("Ctrl+N"));
+    assert!(rendered.contains("AGENT WALL"));
+    assert!(rendered.contains("Start a session"));
+    assert!(rendered.contains("Commands Available workspace"));
+    assert!(rendered.contains("SESSION HISTORY"));
+    assert!(rendered.contains("Git:"));
+    assert!(rendered.contains("Uptime:"));
+    assert!(!rendered.contains("LETTERBLACK ENGINE"));
+}
+
+#[test]
+fn transcript_renders_user_and_agent_lines_in_the_designed_form() {
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+    let mut app = App::default();
+    app.transcript.push("you        hello lbe".to_owned());
+    app.transcript.push("lbe agent  how can i help".to_owned());
+    terminal
+        .draw(|frame| draw(frame, &app))
+        .expect("transcript frame should render");
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains("• hello lbe"));
+    assert!(rendered.contains(".... how can i help"));
 }
 
 #[test]
@@ -3419,6 +3478,29 @@ fn command_palette_runs_existing_lbe_commands() {
     app.handle_key(KeyCode::Enter.into(), &mut wrapper, now);
     assert_eq!(app.panel, Some(MockPanel::Model));
     assert_eq!(wrapper.requests, vec![UserRequest::RefreshProviderCatalog]);
+}
+
+#[test]
+fn ctrl_k_opens_the_palette_and_ctrl_n_starts_a_new_session() {
+    let mut app = App::default();
+    let mut wrapper = RecordingWrapper::new();
+    let now = Instant::now();
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('k'), Modifiers::CONTROL),
+        &mut wrapper,
+        now,
+    );
+    assert!(app.show_command_palette);
+    app.handle_key(KeyCode::Escape.into(), &mut wrapper, now);
+    assert!(!app.show_command_palette);
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('n'), Modifiers::CONTROL),
+        &mut wrapper,
+        now,
+    );
+    assert_eq!(wrapper.requests, vec![UserRequest::StartSession]);
 }
 
 #[test]

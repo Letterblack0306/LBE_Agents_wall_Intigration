@@ -101,10 +101,6 @@ fn terminal_cursor_visible(visible: bool) -> Csi {
 }
 
 pub(crate) fn draw(frame: &mut Frame, app: &App) {
-    if app.phase == Phase::Landing {
-        draw_landing(frame, app);
-        return;
-    }
     draw_at(frame, app, Duration::from_secs(2));
 }
 
@@ -133,40 +129,25 @@ pub(crate) fn draw_at(frame: &mut Frame, app: &App, elapsed: Duration) {
         return;
     }
 
-    // Below the comfortable desktop breakpoint, remove decorative chrome and
-    // give the transcript the space. The declared 60-column floor is useful
-    // only if it has a compact, single-pane presentation.
-    let safe_area = area.inner(Margin::new(if area.width < 72 { 1 } else { 2 }, 1));
-    let compact = safe_area.width < 72 || safe_area.height < 20;
-    if compact {
-        let sections = Layout::vertical([
-            Constraint::Length(2),
-            Constraint::Length(1),
-            Constraint::Min(2),
-            Constraint::Length(2),
-            Constraint::Length(3),
-        ])
-        .split(safe_area);
-        draw_chrome(frame, sections[0]);
-        draw_header(frame, sections[1], app);
-        draw_body(frame, sections[2], app);
-        draw_composer(frame, sections[3], app, elapsed);
-        draw_footer(frame, sections[4], app);
-    } else {
-        let sections = Layout::vertical([
-            Constraint::Length(2),
-            Constraint::Length(1),
-            Constraint::Min(10),
-            Constraint::Length(3),
-            Constraint::Length(3),
-        ])
-        .split(safe_area);
-        draw_chrome(frame, sections[0]);
-        draw_header(frame, sections[1], app);
-        draw_body(frame, sections[2], app);
-        draw_composer(frame, sections[3], app, elapsed);
-        draw_footer(frame, sections[4], app);
-    }
+    // Design_User shell (Letterblack LBE — Terminal Interface): slate outer
+    // frame, empty top band, three columns on wide terminals (logo/authority
+    // rail, Agent Wall conversation, commands/history rail), and a one-line
+    // status footer. Narrow terminals keep the same center column only.
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(PALETTE.line))
+        .style(Style::default().bg(PALETTE.bg));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+    let sections = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(6),
+        Constraint::Length(3),
+    ])
+    .split(inner);
+    draw_top_band(frame, sections[0]);
+    draw_body(frame, sections[1], app, elapsed);
+    draw_footer(frame, sections[2], app);
     if no_color_enabled() {
         for cell in frame.buffer_mut().content.iter_mut() {
             cell.set_style(Style::default());
@@ -174,342 +155,374 @@ pub(crate) fn draw_at(frame: &mut Frame, app: &App, elapsed: Duration) {
     }
 }
 
+/// Top/bottom band fill from the Design_User frames (#1E2028).
+const BAND_BG: Color = Color::Rgb(30, 32, 40);
+/// Side-rail fill from the Design_User frames (#0B0C0E).
+const RAIL_BG: Color = Color::Rgb(11, 12, 14);
+
 pub(crate) fn draw_chrome(frame: &mut Frame, area: Rect) {
-    frame.render_widget(
-        Block::default().style(Style::default().bg(Color::Rgb(10, 12, 15))),
-        area,
-    );
+    frame.render_widget(Block::default().style(Style::default().bg(BAND_BG)), area);
 }
 
+fn draw_top_band(frame: &mut Frame, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::BOTTOM)
+        .border_style(Style::default().fg(PALETTE.line))
+        .style(Style::default().bg(BAND_BG));
+    frame.render_widget(block, area);
+}
+
+/// Center-column header: `AGENT WALL` left, active mode in red at right.
+/// On narrow terminals (no side rails) a second line carries the real
+/// workspace/provider/model/connection projection.
 pub(crate) fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
-    let connection = app.snapshot.connection;
-    let connection_label = if connection == RuntimeConnection::Connected {
-        " LIVE "
-    } else {
-        " PREVIEW "
-    };
-    let connection_style = Style::default()
-        .fg(PALETTE.bg)
-        .bg(connection.color())
-        .add_modifier(Modifier::BOLD);
-    let inner = area.inner(Margin::new(if area.width < 72 { 1 } else { 2 }, 0));
-    let header_columns =
-        Layout::horizontal([Constraint::Length(18), Constraint::Min(1)]).split(inner);
-    let brand = Line::from(vec![
-        Span::styled(
-            "LETTER",
-            Style::default()
-                .fg(PALETTE.ink)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "BLACK",
+    let inner = area.inner(Margin::new(2, 0));
+    let columns = Layout::horizontal([Constraint::Min(12), Constraint::Length(24)]).split(inner);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "AGENT WALL",
+            Style::default().fg(PALETTE.muted),
+        )))
+        .style(Style::default().bg(PALETTE.bg)),
+        columns[0],
+    );
+    let mode_span = |label: &'static str, active: bool| {
+        let style = if active {
             Style::default()
                 .fg(PALETTE.red)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            " ENGINE",
-            Style::default()
-                .fg(PALETTE.ink)
-                .add_modifier(Modifier::BOLD),
-        ),
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(PALETTE.muted)
+        };
+        Span::styled(label, style)
+    };
+    let mode_line = Line::from(vec![
+        Span::styled("Mode-  ", Style::default().fg(PALETTE.muted)),
+        mode_span("Act", app.agent_mode == AgentMode::Build),
+        Span::styled("/", Style::default().fg(PALETTE.faint)),
+        mode_span("Plan", app.agent_mode == AgentMode::Plan),
+        Span::styled("/", Style::default().fg(PALETTE.faint)),
+        mode_span("Audit", app.agent_mode == AgentMode::Audit),
     ]);
     frame.render_widget(
-        Paragraph::new(brand).style(Style::default().bg(PALETTE.bg)),
-        header_columns[0],
+        Paragraph::new(mode_line)
+            .style(Style::default().bg(PALETTE.bg))
+            .alignment(Alignment::Right),
+        columns[1],
     );
-    let status = format!(
-        "{} {} · {} · {}{}",
-        connection.marker(),
-        connection.label(),
-        if connection == RuntimeConnection::Connected {
-            "AGENT WALL"
-        } else {
-            "UI CONTRACT PREVIEW"
-        },
-        app.agent_mode.label(),
-        connection_label,
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                truncate_text(
-                    &status,
-                    header_columns[1]
-                        .width
-                        .saturating_sub(connection_label.len() as u16) as usize,
-                ),
-                Style::default().fg(connection.color()),
-            ),
-            Span::styled(connection_label, connection_style),
-        ]))
-        .style(Style::default().bg(PALETTE.bg))
-        .alignment(Alignment::Right),
-        header_columns[1],
-    );
+    if area.height >= 2 && !show_side_rails(frame.area().width, frame.area().height) {
+        let info = format!(
+            "{} · {} / {} · {}",
+            app.snapshot.workspace_label,
+            provider_label(app),
+            model_label(app),
+            app.snapshot.connection.label()
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_text(&info, inner.width as usize),
+                Style::default().fg(PALETTE.faint),
+            )))
+            .style(Style::default().bg(PALETTE.bg)),
+            Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        );
+    }
 }
 
-pub(crate) fn draw_body(frame: &mut Frame, area: Rect, app: &App) {
-    // Keep the first-load experience single-pane until both the sidebar and a
-    // useful transcript column can fit without clipping. This mirrors the
-    // compact behavior of terminal clients while preserving the navigation
-    // rail on genuinely wide displays.
-    if area.width >= 136 && area.height >= 24 {
-        let columns = Layout::horizontal([Constraint::Length(24), Constraint::Min(1)]).split(area);
-        draw_navigation_sidebar(frame, columns[0], app);
-        draw_main_body(frame, columns[1], app, true);
+fn show_side_rails(width: u16, height: u16) -> bool {
+    width >= 108 && height >= 8
+}
+
+fn provider_label(app: &App) -> String {
+    app.snapshot
+        .selected_model
+        .as_ref()
+        .map(|model| model.provider_id.label().to_owned())
+        .or_else(|| {
+            app.snapshot
+                .providers
+                .first()
+                .map(|provider| provider.provider_id.label().to_owned())
+        })
+        .unwrap_or_else(|| "Select provider".to_owned())
+}
+
+fn model_label(app: &App) -> String {
+    app.snapshot
+        .selected_model
+        .as_ref()
+        .map(|model| model.model_id.clone())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            let value = app.snapshot.model_id.trim();
+            if value.is_empty() || value.eq_ignore_ascii_case("Model ID") {
+                "Select model".to_owned()
+            } else {
+                value.to_owned()
+            }
+        })
+}
+
+fn workspace_display(app: &App) -> String {
+    let label = app.snapshot.workspace_label.trim();
+    if label.is_empty() {
+        "Select workspace".to_owned()
+    } else {
+        label.to_owned()
+    }
+}
+
+fn workspace_basename(app: &App) -> String {
+    let label = workspace_display(app);
+    let trimmed = label.trim_end_matches(['\\', '/']);
+    trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
+pub(crate) fn draw_body(frame: &mut Frame, area: Rect, app: &App, elapsed: Duration) {
+    if show_side_rails(frame.area().width, frame.area().height) {
+        let columns = Layout::horizontal([
+            Constraint::Length(30),
+            Constraint::Min(30),
+            Constraint::Length(34),
+        ])
+        .split(area);
+        draw_left_rail(frame, columns[0], app);
+        draw_center_column(frame, columns[1], app, elapsed);
+        draw_right_rail(frame, columns[2], app);
         return;
     }
-
-    draw_main_body(frame, area, app, false);
+    draw_center_column(frame, area, app, elapsed);
 }
 
-fn draw_navigation_sidebar(frame: &mut Frame, area: Rect, app: &App) {
-    let block = Block::default()
-        .borders(Borders::RIGHT)
-        .border_style(Style::default().fg(PALETTE.line))
-        .style(Style::default().bg(PALETTE.bg));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let session = app.snapshot.session_id.as_deref().unwrap_or("not attached");
-    let workspace = if app.snapshot.workspace_label.is_empty() {
-        "not attached"
-    } else {
-        app.snapshot.workspace_label.as_str()
-    };
-    let mut lines = vec![
-        Line::from(Span::styled(
-            "WORKSPACE",
-            Style::default()
-                .fg(PALETTE.amber)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            truncate_text(workspace, inner.width as usize),
-            Style::default().fg(PALETTE.faint),
-        )),
-        Line::default(),
-        Line::from(Span::styled(
-            "CURRENT SESSION",
-            Style::default().fg(PALETTE.muted),
-        )),
-        Line::from(Span::styled(
-            truncate_text(session, inner.width as usize),
-            Style::default().fg(PALETTE.ink),
-        )),
-        Line::from(Span::styled(
-            truncate_text(
-                &format!(
-                    "{} · {}",
-                    app.snapshot.session_state.label(),
-                    app.agent_mode.label()
-                ),
-                inner.width as usize,
-            ),
-            Style::default().fg(app.snapshot.connection.color()),
-        )),
-        Line::default(),
-    ];
-    let runtime_status = if app.snapshot.connection == RuntimeConnection::Connected {
-        "LIVE · authoritative runtime attached"
-    } else {
-        "PREVIEW · no runtime attached"
-    };
-    lines.push(Line::from(Span::styled(
-        truncate_text(runtime_status, inner.width as usize),
-        Style::default().fg(app.snapshot.connection.color()),
-    )));
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        truncate_text("Tab mode · F2 provider · F3 model", inner.width as usize),
-        Style::default().fg(PALETTE.faint),
-    )));
-    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
-}
-
-fn draw_workspace_sidebar(frame: &mut Frame, area: Rect, app: &App) {
-    let block = Block::default()
-        .borders(Borders::RIGHT)
-        .border_style(Style::default().fg(PALETTE.line))
-        .style(Style::default().bg(PALETTE.bg));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let mut lines = vec![Line::from(Span::styled(
-        "FILES // WORKSPACE",
-        Style::default()
-            .fg(PALETTE.amber)
-            .add_modifier(Modifier::BOLD),
-    ))];
-    if let Some(listing) = &app.workspace_listing {
-        lines.push(Line::from(Span::styled(
-            truncate_text(&listing.path, inner.width.saturating_sub(1) as usize),
-            Style::default().fg(PALETTE.faint),
-        )));
-        lines.push(Line::default());
-        if listing.entries.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "(empty)",
-                Style::default().fg(PALETTE.muted),
-            )));
-        } else {
-            for (index, entry) in listing.entries.iter().enumerate() {
-                let selected = index == app.workspace_cursor;
-                let marker = if entry.entry_type == "directory" {
-                    "▸"
-                } else {
-                    "·"
-                };
-                let row_style = if selected {
-                    Style::default()
-                        .fg(PALETTE.bg)
-                        .bg(PALETTE.amber)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(PALETTE.ink)
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{} ", if selected { "▸" } else { marker }),
-                        if selected {
-                            row_style
-                        } else {
-                            Style::default().fg(if entry.entry_type == "directory" {
-                                PALETTE.amber
-                            } else {
-                                PALETTE.faint
-                            })
-                        },
-                    ),
-                    Span::styled(
-                        truncate_text(&entry.name, inner.width.saturating_sub(4) as usize),
-                        row_style,
-                    ),
-                ]));
-            }
-        }
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            format!("{} entries · read-only", listing.entries.len()),
-            Style::default().fg(PALETTE.faint),
-        )));
-        lines.push(Line::from(Span::styled(
-            "↑↓ move · Enter open",
-            Style::default().fg(PALETTE.amber),
-        )));
-    } else {
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            "waiting for Agent Wall…",
-            Style::default().fg(PALETTE.muted),
-        )));
-    }
-    frame.render_widget(Paragraph::new(Text::from(lines)).scroll((0, 0)), inner);
-}
-
-fn draw_landing(frame: &mut Frame, app: &App) {
-    let area = frame.area();
-    let safe_area = area.inner(Margin::new(2, 1));
-    let mode = match app.agent_mode {
-        AgentMode::Build => "Build",
-        AgentMode::Plan => "Plan",
-        AgentMode::Audit => "Audit",
-    };
-
-    // Vertical centering for the landing content
+fn draw_center_column(frame: &mut Frame, area: Rect, app: &App, elapsed: Duration) {
     let sections = Layout::vertical([
-        Constraint::Percentage(20),
-        Constraint::Min(16),
-        Constraint::Percentage(20),
+        Constraint::Length(2),
+        Constraint::Min(4),
+        Constraint::Length(4),
     ])
-    .split(safe_area);
+    .split(area);
+    draw_header(frame, sections[0], app);
+    draw_main_body(frame, sections[1], app);
+    draw_composer(frame, sections[2], app, elapsed);
+}
 
-    // Main landing block
+fn section_label(text: &'static str) -> Line<'static> {
+    Line::from(Span::styled(text, Style::default().fg(PALETTE.faint)))
+}
+
+fn rail_row(text: String) -> Line<'static> {
+    Line::from(Span::styled(text, Style::default().fg(PALETTE.ink)))
+}
+
+fn rail_muted(text: String) -> Line<'static> {
+    Line::from(Span::styled(text, Style::default().fg(PALETTE.muted)))
+}
+
+fn authority_label(app: &App) -> String {
+    if let Some(permission) = app
+        .snapshot
+        .session_context
+        .as_ref()
+        .and_then(|context| context.data.session.permission.as_deref())
+        .filter(|value| !value.trim().is_empty())
+    {
+        return permission.to_owned();
+    }
+    if app.agent_mode == AgentMode::Audit || app.snapshot.connection != RuntimeConnection::Connected
+    {
+        return "Read-only".to_owned();
+    }
+    match app.agent_mode {
+        AgentMode::Build => "Act".to_owned(),
+        AgentMode::Plan => "Plan".to_owned(),
+        AgentMode::Audit => "Read-only".to_owned(),
+    }
+}
+
+fn draw_left_rail(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(PALETTE.green))
-        .style(Style::default().bg(PALETTE.bg))
-        .title(Line::from(vec![Span::styled(
-            " LBE - LOCKSTEP BOUNDARY ENGINE ",
-            Style::default()
-                .fg(PALETTE.green)
-                .add_modifier(Modifier::BOLD),
-        )]))
-        .title_alignment(Alignment::Center);
+        .borders(Borders::RIGHT)
+        .border_style(Style::default().fg(PALETTE.line))
+        .style(Style::default().bg(RAIL_BG));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
-    let inner = block.inner(sections[1]);
-    frame.render_widget(block, sections[1]);
-
-    // Landing content
+    let logo_fg = Style::default()
+        .fg(PALETTE.ink)
+        .add_modifier(Modifier::BOLD);
+    let logo_red = Style::default()
+        .fg(PALETTE.red)
+        .add_modifier(Modifier::BOLD);
     let mut lines = vec![
+        Line::from(vec![
+            Span::styled("┌───┐  ", logo_fg),
+            Span::styled("L", logo_red),
+            Span::styled("OCKSTEP", logo_fg),
+        ]),
+        Line::from(vec![
+            Span::styled("│[", logo_fg),
+            Span::styled("|", logo_red),
+            Span::styled("]│  ", logo_fg),
+            Span::styled("B", logo_red),
+            Span::styled("OUNDARY", logo_fg),
+        ]),
+        Line::from(vec![
+            Span::styled("└───┘  ", logo_fg),
+            Span::styled("E", logo_red),
+            Span::styled("NGINE", logo_fg),
+        ]),
         Line::default(),
-        Line::from(Span::styled(
-            "Welcome to LBE",
-            Style::default()
-                .fg(PALETTE.amber)
-                .add_modifier(Modifier::BOLD),
-        )),
+        Line::from(vec![
+            Span::styled(
+                format!("{} ", app.snapshot.connection.marker()),
+                Style::default().fg(app.snapshot.connection.color()),
+            ),
+            Span::styled(
+                app.snapshot.connection.label(),
+                Style::default().fg(app.snapshot.connection.color()),
+            ),
+        ]),
         Line::default(),
-        Line::from(Span::styled(
-            if app.snapshot.connection == RuntimeConnection::Connected {
-                "Connected to LBE runtime"
-            } else {
-                "Configure your provider to get started."
-            },
-            Style::default().fg(PALETTE.ink),
+        section_label("WORKSPACE"),
+        rail_row(truncate_text(
+            &workspace_basename(app),
+            inner.width.saturating_sub(3) as usize,
         )),
-        Line::default(),
-        Line::from(Span::styled(
-            "Provider:",
-            Style::default().fg(PALETTE.muted),
-        )),
-        Line::from(Span::styled(
-            if app.snapshot.providers.is_empty() {
-                "  ▸ Select a provider (F2)".to_string()
-            } else {
-                format!("  ▸ {} providers available", app.snapshot.providers.len())
-            },
-            Style::default().fg(if app.snapshot.providers.is_empty() {
-                PALETTE.ink
-            } else {
-                PALETTE.green
-            }),
-        )),
-        Line::default(),
-        Line::from(Span::styled("Model:", Style::default().fg(PALETTE.muted))),
-        Line::from(Span::styled(
-            if app.snapshot.model_id.is_empty() {
-                "  ▸ Select a model (F3)".to_string()
-            } else {
-                format!("  ▸ {}", app.snapshot.model_id)
-            },
-            Style::default().fg(if app.snapshot.model_id.is_empty() {
-                PALETTE.ink
-            } else {
-                PALETTE.green
-            }),
+        rail_muted(format!(
+            "Session: {}",
+            truncate_text(
+                app.snapshot.session_id.as_deref().unwrap_or("New session"),
+                inner.width.saturating_sub(11) as usize,
+            )
         )),
         Line::default(),
-        Line::from(Span::styled(
-            format!("Mode: {mode}  (Tab to switch)"),
-            Style::default().fg(PALETTE.faint),
-        )),
+        section_label("PROVIDER / MODEL"),
+        rail_row(format!("{} ▾", provider_label(app))),
+        rail_row(format!("{} ▾", model_label(app))),
+        rail_muted("Refresh catalog".to_owned()),
         Line::default(),
-        Line::from(Span::styled(
-            "Press Enter to continue · F2 provider · F3 model · Tab mode",
-            Style::default().fg(PALETTE.green),
-        )),
+        section_label("AUTHORITY"),
+        Line::from(vec![
+            Span::styled("Mode: ", Style::default().fg(PALETTE.muted)),
+            Span::styled(authority_label(app), Style::default().fg(PALETTE.ink)),
+        ]),
+        rail_muted("Inspect permissions".to_owned()),
+        rail_muted("Stop all…".to_owned()),
+        Line::default(),
+        section_label("SHORTCUTS"),
+        Line::from(vec![
+            Span::styled("Ctrl+K  ", Style::default().fg(PALETTE.ink)),
+            Span::styled("Command palette", Style::default().fg(PALETTE.muted)),
+        ]),
+        Line::from(vec![
+            Span::styled("Ctrl+N  ", Style::default().fg(PALETTE.ink)),
+            Span::styled("New session", Style::default().fg(PALETTE.muted)),
+        ]),
+        Line::from(vec![
+            Span::styled("Tab     ", Style::default().fg(PALETTE.ink)),
+            Span::styled("Switch mode", Style::default().fg(PALETTE.muted)),
+        ]),
     ];
-
+    lines.shrink_to_fit();
     frame.render_widget(
-        Paragraph::new(Text::from(lines)).alignment(Alignment::Center),
-        inner,
+        Paragraph::new(Text::from(lines))
+            .style(Style::default().bg(RAIL_BG))
+            .wrap(Wrap { trim: true }),
+        inner.inner(Margin::new(1, 1)),
     );
 }
 
-fn draw_main_body(frame: &mut Frame, area: Rect, app: &App, split_layout: bool) {
-    let welcome = app.transcript.is_empty()
+fn draw_right_rail(frame: &mut Frame, area: Rect, app: &App) {
+    let block = Block::default()
+        .borders(Borders::LEFT)
+        .border_style(Style::default().fg(PALETTE.line))
+        .style(Style::default().bg(RAIL_BG));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Commands Available workspace",
+            Style::default().fg(PALETTE.ink),
+        )),
+        Line::default(),
+    ];
+    let mut commands: Vec<String> = Vec::new();
+    if let Some(validation) = &app.snapshot.validation {
+        for policy in &validation.data.policies {
+            let command = policy.command.join(" ");
+            if !command.is_empty() && !commands.contains(&command) {
+                commands.push(command);
+            }
+        }
+    }
+    if commands.is_empty() {
+        lines.push(rail_muted("No workspace commands projected.".to_owned()));
+    } else {
+        for command in commands.iter().take(6) {
+            lines.push(rail_row(command.clone()));
+        }
+    }
+    // Session history sits lower in the rail, mirroring the designed frame.
+    let target = (inner.height.saturating_sub(2) as usize * 45) / 100;
+    while lines.len() < target {
+        lines.push(Line::default());
+    }
+    lines.push(section_label("SESSION HISTORY"));
+    lines.push(Line::default());
+    let current = app.snapshot.session_id.as_deref();
+    let mut history: Vec<(String, String, bool)> = Vec::new();
+    if let Some(current_id) = current {
+        if !app
+            .snapshot
+            .sessions
+            .iter()
+            .any(|session| session.session_id == current_id)
+        {
+            history.push((
+                current_id.to_owned(),
+                app.snapshot.session_state.label().to_owned(),
+                true,
+            ));
+        }
+    }
+    for session in app.snapshot.sessions.iter().rev() {
+        history.push((
+            session.session_id.clone(),
+            session.status.label().to_owned(),
+            Some(session.session_id.as_str()) == current,
+        ));
+    }
+    if history.is_empty() {
+        lines.push(rail_muted("No prior sessions".to_owned()));
+    } else {
+        for (session_id, status, is_current) in history.iter().take(8) {
+            let marker = if *is_current { "● " } else { "  " };
+            lines.push(Line::from(vec![
+                Span::styled(marker, Style::default().fg(PALETTE.red)),
+                Span::styled(
+                    truncate_text(session_id, 24),
+                    Style::default().fg(PALETTE.ink),
+                ),
+                Span::styled(format!(" · {}", status), Style::default().fg(PALETTE.muted)),
+            ]));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .style(Style::default().bg(RAIL_BG))
+            .wrap(Wrap { trim: true }),
+        inner.inner(Margin::new(1, 1)),
+    );
+}
+
+fn draw_main_body(frame: &mut Frame, area: Rect, app: &App) {
+    let _welcome = app.transcript.is_empty()
         && app.panel.is_none()
         && app.workspace_patch.is_none()
         && app.workspace_file.is_none()
@@ -517,15 +530,7 @@ fn draw_main_body(frame: &mut Frame, area: Rect, app: &App, split_layout: bool) 
         && !app.show_shortcuts
         && !app.show_command_palette
         && app.agent_mode != AgentMode::Audit;
-    let content = if split_layout
-        && app.panel.is_none()
-        && app.workspace_patch.is_none()
-        && app.workspace_file.is_none()
-        && !app.show_shortcuts
-        && app.agent_mode != AgentMode::Audit
-    {
-        transcript_text(app)
-    } else if app.show_command_palette {
+    let content = if app.show_command_palette {
         command_palette_text(app)
     } else if let Some(panel) = app.panel {
         mock_panel_text_for_app(panel, app)
@@ -547,7 +552,10 @@ fn draw_main_body(frame: &mut Frame, area: Rect, app: &App, split_layout: bool) 
     } else if app.agent_mode == AgentMode::Audit {
         audit_text(app)
     } else if app.transcript.is_empty() {
-        welcome_text(area.height, app)
+        welcome_text(
+            app,
+            show_side_rails(frame.area().width, frame.area().height),
+        )
     } else {
         transcript_text(app)
     };
@@ -570,11 +578,7 @@ fn draw_main_body(frame: &mut Frame, area: Rect, app: &App, split_layout: bool) 
     };
     frame.render_widget(
         Paragraph::new(content)
-            .alignment(if welcome {
-                Alignment::Center
-            } else {
-                Alignment::Left
-            })
+            .alignment(Alignment::Left)
             .style(Style::default().fg(PALETTE.ink).bg(PALETTE.bg))
             .wrap(Wrap { trim: true })
             .scroll((scroll, 0)),
@@ -780,176 +784,195 @@ pub(crate) fn draw_composer(frame: &mut Frame, area: Rect, app: &App, elapsed: D
             Style::default().fg(PALETTE.muted),
         )),
         _ if app.input.is_empty() => Line::from(vec![
-            Span::styled("> ", Style::default().fg(PALETTE.ink)),
             Span::styled(cursor, Style::default().fg(PALETTE.red)),
             Span::styled(
-                format!(" {}", mode_placeholder(app.agent_mode)),
+                " Type a prompt or open the command palette",
                 Style::default().fg(PALETTE.muted),
             ),
         ]),
-        _ => Line::from(vec![
-            Span::styled("> ", Style::default().fg(PALETTE.ink)),
-            Span::styled(
-                format!("{}{}", app.input, cursor),
-                Style::default().fg(PALETTE.ink),
-            ),
-        ]),
+        _ => Line::from(vec![Span::styled(
+            format!("{}{}", app.input, cursor),
+            Style::default().fg(PALETTE.ink),
+        )]),
     };
 
-    let rule = "─".repeat(area.width as usize);
-    if area.height >= 3 {
-        let rows = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(area);
-        frame.render_widget(
-            Paragraph::new(rule.clone()).style(Style::default().fg(PALETTE.line).bg(PALETTE.bg)),
-            rows[0],
-        );
+    if area.height < 4 || area.width < 12 {
         frame.render_widget(
             Paragraph::new(composer_line).style(Style::default().bg(PALETTE.bg)),
-            rows[1],
-        );
-        frame.render_widget(
-            Paragraph::new(rule).style(Style::default().fg(PALETTE.line).bg(PALETTE.bg)),
-            rows[2],
-        );
-    } else {
-        frame.render_widget(
-            Paragraph::new(composer_line).style(Style::default().bg(PALETTE.bg)),
-            area,
-        );
-    }
-}
-
-pub(crate) fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
-    if area.width < 72 || area.height < 3 {
-        let hint = if matches!(app.phase, Phase::AwaitingApproval { .. }) {
-            "Enter approve · Esc reject · ? help"
-        } else if matches!(app.phase, Phase::Running) {
-            "Ctrl+C abort · ? help"
-        } else if app.show_shortcuts {
-            "? close help · Esc close view"
-        } else {
-            "Enter submit · Ctrl+P commands · F2 provider · F3 model"
-        };
-        frame.render_widget(
-            Paragraph::new(truncate_text(hint, area.width as usize))
-                .style(Style::default().fg(PALETTE.faint).bg(PALETTE.bg)),
             area,
         );
         return;
     }
-    let rows = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .split(area);
-
-    let shortcut_label = if app.show_shortcuts {
-        "? close shortcuts"
-    } else {
-        "? for shortcuts · Ctrl+P commands · F2 provider · F3 model"
-    };
-
-    let line_one = Layout::horizontal([Constraint::Min(1), Constraint::Length(24)]).split(rows[0]);
-    let provider_model = app
-        .snapshot
-        .selected_model
-        .as_ref()
-        .map(|model| format!("{} / {}", model.provider_id.label(), model.model_id))
-        .unwrap_or_else(|| app.snapshot.model_id.clone());
-    let context_percent = if app.snapshot.context_capacity == 0 {
-        0
-    } else {
-        app.snapshot.context_used.saturating_mul(100) / app.snapshot.context_capacity
-    };
-    let line_one_text = format!(
-        "{} · {} · context {}%",
-        match app.agent_mode {
-            AgentMode::Build => "Runtime",
-            AgentMode::Plan => "Plan",
-            AgentMode::Audit => "Audit",
-        },
-        provider_model,
-        context_percent
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(PALETTE.line))
+        .style(Style::default().bg(PALETTE.bg));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(inner);
+    frame.render_widget(
+        Paragraph::new(composer_line).style(Style::default().bg(PALETTE.bg)),
+        rows[0],
     );
     frame.render_widget(
-        Paragraph::new(truncate_text(&line_one_text, line_one[0].width as usize))
-            .style(Style::default().fg(PALETTE.faint).bg(PALETTE.bg)),
-        line_one[0],
+        Paragraph::new(composer_hint_line(inner.width as usize)),
+        rows[1],
     );
-    frame.render_widget(
-        Paragraph::new(truncate_text(shortcut_label, line_one[1].width as usize))
-            .style(Style::default().fg(PALETTE.faint).bg(PALETTE.bg))
-            .alignment(Alignment::Right),
-        line_one[1],
-    );
+}
 
-    let (branch, changed_files) = app
+fn composer_hint_line(width: usize) -> Line<'static> {
+    let chunks: [&str; 4] = [
+        "Submit",
+        "use / Commands",
+        "Shift+Enter New line",
+        "? Shortcuts",
+    ];
+    let text_len: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+    let gaps = chunks.len() - 1;
+    let spare = width.saturating_sub(text_len);
+    let base_gap = if spare == 0 { 1 } else { (spare / gaps).max(1) };
+    let mut spans = Vec::new();
+    for (index, chunk) in chunks.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(
+                " ".repeat(base_gap),
+                Style::default().fg(PALETTE.faint),
+            ));
+        }
+        let style = if index == 0 {
+            Style::default().fg(PALETTE.muted)
+        } else {
+            Style::default().fg(PALETTE.faint)
+        };
+        spans.push(Span::styled((*chunk).to_owned(), style));
+    }
+    let mut line = Line::from(spans);
+    if line.width() > width {
+        line = Line::from(Span::styled(
+            truncate_text(&chunks.join("  "), width),
+            Style::default().fg(PALETTE.faint),
+        ));
+    }
+    line
+}
+
+pub(crate) fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
+    let (branch, changed) = app
         .snapshot
         .session_context
         .as_ref()
         .map(|context| {
             (
                 context.data.workspace.branch.clone(),
-                context.data.workspace.status_short.len(),
+                Some(context.data.workspace.status_short.len()),
             )
         })
-        .unwrap_or_else(|| ("branch unavailable".to_owned(), 0));
-    let line_two = format!(
-        "branch ({branch}) · {} changed file(s) · {}",
-        changed_files,
-        if app.snapshot.connection == RuntimeConnection::Connected {
-            "LBE boundary active"
+        .unwrap_or_else(|| ("-".to_owned(), None));
+    let runtime = if matches!(app.phase, Phase::Running) {
+        "RUNNING".to_owned()
+    } else if matches!(app.phase, Phase::AwaitingApproval { .. }) {
+        "WAITING".to_owned()
+    } else {
+        app.snapshot
+            .session_state
+            .label()
+            .replace("WAITING FOR APPROVAL", "WAITING")
+            .replace("WAITING FOR INPUT", "WAITING")
+    };
+    let uptime = if app.snapshot.elapsed_seconds == 0 {
+        "-".to_owned()
+    } else {
+        format_uptime(app.snapshot.elapsed_seconds)
+    };
+    let segment = |label: &'static str, value: String| -> Vec<Span<'static>> {
+        vec![
+            Span::styled(label, Style::default().fg(PALETTE.muted)),
+            Span::styled(value, Style::default().fg(PALETTE.ink)),
+        ]
+    };
+    let mut left: Vec<Span<'static>> = Vec::new();
+    left.extend(segment(
+        "Git: ",
+        if branch.is_empty() {
+            "-".to_owned()
         } else {
-            "LBE boundary unavailable"
-        }
-    );
-    frame.render_widget(
-        Paragraph::new(truncate_text(&line_two, rows[1].width as usize))
-            .style(Style::default().fg(PALETTE.red).bg(PALETTE.bg)),
-        rows[1],
-    );
+            branch
+        },
+    ));
+    left.push(Span::raw("    "));
+    left.extend(segment(
+        "Changed: ",
+        changed.map_or_else(|| "-".to_owned(), |count| count.to_string()),
+    ));
+    left.push(Span::raw("    "));
+    left.extend(segment("Boundary: ", "ACTIVE".to_owned()));
+    left.push(Span::raw("    "));
+    left.extend(segment("Runtime: ", runtime));
+    if area.width >= 100 && app.snapshot.context_capacity > 0 {
+        let percent = app.snapshot.context_used.saturating_mul(100) / app.snapshot.context_capacity;
+        left.push(Span::raw("    "));
+        left.extend(segment("Context: ", format!("{percent}%")));
+    }
+    // Approval / abort affordances stay visible in the footer on narrow
+    // terminals where the composer hint row is truncated away.
+    let hint: Option<&str> = if matches!(app.phase, Phase::AwaitingApproval { .. }) {
+        Some("Enter approve · Esc reject")
+    } else if matches!(app.phase, Phase::Running) {
+        Some("Ctrl+C abort")
+    } else {
+        None
+    };
+    if let Some(hint) = hint {
+        left.push(Span::raw("    "));
+        left.push(Span::styled(
+            hint.to_owned(),
+            Style::default().fg(PALETTE.amber),
+        ));
+    }
 
-    let policy_line = app
-        .snapshot
-        .session_context
-        .as_ref()
-        .map(|context| {
-            format!(
-                "Enter submit · permission {} · runtime policy {} · evidence policy {}",
-                context
-                    .data
-                    .session
-                    .permission
-                    .as_deref()
-                    .unwrap_or("unknown"),
-                context
-                    .data
-                    .session
-                    .runtime_policy
-                    .as_deref()
-                    .unwrap_or("unknown"),
-                context
-                    .data
-                    .session
-                    .evidence_policy_id
-                    .as_deref()
-                    .unwrap_or("unknown")
-            )
-        })
-        .unwrap_or_else(|| {
-            "Enter submit · policy projection unavailable · approval remains LBE-owned".to_owned()
-        });
-    frame.render_widget(
-        Paragraph::new(truncate_text(&policy_line, rows[2].width as usize))
-            .style(Style::default().fg(PALETTE.muted).bg(PALETTE.bg)),
-        rows[2],
-    );
+    let right_text = format!("Uptime: {uptime}");
+    let right_width = (right_text.chars().count() as u16).min(area.width);
+    if area.height >= 3 {
+        let block = Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(PALETTE.line))
+            .style(Style::default().bg(BAND_BG));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let columns =
+            Layout::horizontal([Constraint::Min(1), Constraint::Length(right_width)]).split(inner);
+        frame.render_widget(
+            Paragraph::new(Line::from(left))
+                .style(Style::default().bg(BAND_BG))
+                .alignment(Alignment::Left),
+            columns[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("Uptime: ", Style::default().fg(PALETTE.muted)),
+                Span::styled(uptime, Style::default().fg(PALETTE.ink)),
+            ]))
+            .style(Style::default().bg(BAND_BG))
+            .alignment(Alignment::Right),
+            columns[1],
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(left)).style(Style::default().bg(BAND_BG)),
+            area,
+        );
+    }
+}
+
+fn format_uptime(total_seconds: u64) -> String {
+    let hours = total_seconds / 3600;
+    let minutes = (total_seconds % 3600) / 60;
+    let seconds = total_seconds % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
 }
 
 pub(crate) fn truncate_text(value: &str, width: usize) -> String {
@@ -1024,7 +1047,8 @@ fn shortcut_text() -> Text<'static> {
         Line::from("↑/↓     move files; scroll open files or transcript"),
         Line::from("Enter   open the selected file/directory in the workspace pane"),
         Line::from("Ctrl+L  clear the rendered transcript"),
-        Line::from("Ctrl+P  open command palette"),
+        Line::from("Ctrl+P/K open command palette"),
+        Line::from("Ctrl+N  start a new session"),
         Line::from("chat    describe the task; the agent selects governed capabilities"),
         Line::from("/open   optional developer/agent workspace inspection"),
         Line::from("/patch  optional developer/agent governed patch path"),
@@ -1046,7 +1070,7 @@ fn command_palette_text(app: &App) -> Text<'static> {
     ))];
     lines.push(Line::from(Span::styled(
         "↑↓ choose · Enter run · Esc close",
-        Style::default().fg(PALETTE.amber),
+        Style::default().fg(PALETTE.muted),
     )));
     lines.push(Line::default());
     lines.extend(command_palette_commands().iter().enumerate().map(
@@ -1054,8 +1078,7 @@ fn command_palette_text(app: &App) -> Text<'static> {
             let selected = index == app.command_palette_index;
             let style = if selected {
                 Style::default()
-                    .fg(PALETTE.bg)
-                    .bg(PALETTE.amber)
+                    .fg(PALETTE.red)
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(PALETTE.ink)
@@ -2338,178 +2361,127 @@ fn capability_marker(enabled: bool) -> &'static str {
     }
 }
 
-fn welcome_text(available_height: u16, app: &App) -> Text<'static> {
-    let mut lines = if available_height >= 22 {
-        logo_lines(Duration::from_secs(2))
-    } else if available_height >= 14 {
-        minimal_logo_lines()
+fn welcome_text(app: &App, wide: bool) -> Text<'static> {
+    let connected = app.snapshot.connection == RuntimeConnection::Connected;
+    let heading = if connected {
+        workspace_basename(app)
     } else {
-        Vec::new()
+        "Start a session".to_owned()
     };
-    lines.push(Line::from(Span::styled(
-        "What can I do for you?",
-        Style::default()
-            .fg(PALETTE.ink)
-            .add_modifier(Modifier::BOLD),
-    )));
-    lines.push(Line::from(vec![
-        Span::styled("Your agents propose. ", Style::default().fg(PALETTE.muted)),
-        Span::styled(
-            "LBE decides.",
+    let subtitle = if connected {
+        format!(
+            "Session {} · {}",
+            app.snapshot.session_id.as_deref().unwrap_or("not attached"),
+            app.snapshot.connection.label()
+        )
+    } else {
+        "Choose a workspace, provider and model to start a turn.".to_owned()
+    };
+    let mut lines = vec![
+        Line::from(Span::styled(
+            heading,
             Style::default()
-                .fg(PALETTE.red)
+                .fg(PALETTE.ink)
                 .add_modifier(Modifier::BOLD),
-        ),
-    ]));
-    let provider = app
-        .snapshot
-        .selected_model
-        .as_ref()
-        .map_or("not selected".to_owned(), |model| {
-            model.provider_id.label().to_owned()
-        });
-    let model = app
-        .snapshot
-        .selected_model
-        .as_ref()
-        .map_or("not selected".to_owned(), |model| model.model_id.clone());
-    lines.push(Line::from(vec![
-        Span::styled("Provider  ", Style::default().fg(PALETTE.faint)),
-        Span::styled(provider, Style::default().fg(PALETTE.amber)),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("Model     ", Style::default().fg(PALETTE.faint)),
-        Span::styled(model, Style::default().fg(PALETTE.amber)),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("Workspace ", Style::default().fg(PALETTE.faint)),
-        Span::styled(
-            if app.snapshot.workspace_label.is_empty() {
-                "not attached".to_owned()
-            } else {
-                app.snapshot.workspace_label.clone()
-            },
-            Style::default().fg(PALETTE.ink),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("Session   ", Style::default().fg(PALETTE.faint)),
-        Span::styled(
-            app.snapshot
-                .session_id
-                .as_deref()
-                .unwrap_or("not attached")
-                .to_owned(),
-            Style::default().fg(PALETTE.ink),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("Policy    ", Style::default().fg(PALETTE.faint)),
-        Span::styled(
-            format!(
-                "{} · {}",
-                app.snapshot.connection.label(),
-                if app.snapshot.connection == RuntimeConnection::Connected {
-                    "authorization required for mutation"
-                } else {
-                    "read-only UI contract"
-                }
-            ),
-            Style::default().fg(app.snapshot.connection.color()),
-        ),
-    ]));
-    if let Some(activity) = app.activity_log.last() {
+        )),
+        Line::from(Span::styled(subtitle, Style::default().fg(PALETTE.muted))),
+    ];
+    if !wide {
+        lines.push(Line::default());
         lines.push(Line::from(vec![
-            Span::styled("Activity  ", Style::default().fg(PALETTE.faint)),
+            Span::styled("Provider  ", Style::default().fg(PALETTE.faint)),
+            Span::styled(provider_label(app), Style::default().fg(PALETTE.amber)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("Model     ", Style::default().fg(PALETTE.faint)),
+            Span::styled(model_label(app), Style::default().fg(PALETTE.amber)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("Workspace ", Style::default().fg(PALETTE.faint)),
+            Span::styled(workspace_display(app), Style::default().fg(PALETTE.ink)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("Session   ", Style::default().fg(PALETTE.faint)),
             Span::styled(
-                truncate_text(activity, available_height.saturating_sub(12) as usize),
-                Style::default().fg(PALETTE.green),
+                app.snapshot
+                    .session_id
+                    .as_deref()
+                    .unwrap_or("not attached")
+                    .to_owned(),
+                Style::default().fg(PALETTE.ink),
             ),
         ]));
-    } else {
+        lines.push(Line::from(vec![
+            Span::styled("Policy    ", Style::default().fg(PALETTE.faint)),
+            Span::styled(
+                format!(
+                    "{} · {}",
+                    app.snapshot.connection.label(),
+                    if connected {
+                        "authorization required for mutation"
+                    } else {
+                        "read-only UI contract"
+                    }
+                ),
+                Style::default().fg(app.snapshot.connection.color()),
+            ),
+        ]));
+        let activity = app
+            .activity_log
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "idle · waiting for your request".to_owned());
         lines.push(Line::from(vec![
             Span::styled("Activity  ", Style::default().fg(PALETTE.faint)),
-            Span::styled(
-                "idle · waiting for your request",
-                Style::default().fg(PALETTE.faint),
-            ),
+            Span::styled(activity, Style::default().fg(PALETTE.muted)),
         ]));
     }
-    lines.push(Line::from(Span::styled(
-        "/provider select provider   /model select model   /help shortcuts",
-        Style::default().fg(PALETTE.muted),
-    )));
     Text::from(lines)
 }
 
 fn transcript_text(app: &App) -> Text<'static> {
     let mut lines = Vec::new();
     for entry in &app.transcript {
-        let style = if entry.contains("PASS") {
-            Style::default().fg(PALETTE.green)
+        let line = if let Some(task) = entry.strip_prefix("you") {
+            Line::from(vec![
+                Span::styled("• ", Style::default().fg(PALETTE.red)),
+                Span::styled(
+                    task.trim_start().to_owned(),
+                    Style::default().fg(PALETTE.red),
+                ),
+            ])
+        } else if let Some(text) = entry.strip_prefix("lbe agent") {
+            Line::from(vec![
+                Span::styled(".... ", Style::default().fg(PALETTE.muted)),
+                Span::styled(
+                    text.trim_start().to_owned(),
+                    Style::default().fg(PALETTE.ink),
+                ),
+            ])
+        } else if entry.contains("PASS") {
+            Line::from(Span::styled(
+                entry.clone(),
+                Style::default().fg(PALETTE.green),
+            ))
         } else if entry.contains("REJECTED") {
-            Style::default().fg(PALETTE.amber)
-        } else if entry.starts_with("you") {
-            Style::default().fg(Color::Rgb(117, 185, 239))
+            Line::from(Span::styled(
+                entry.clone(),
+                Style::default().fg(PALETTE.amber),
+            ))
         } else {
-            Style::default().fg(PALETTE.ink)
+            Line::from(Span::styled(
+                entry.clone(),
+                Style::default().fg(PALETTE.ink),
+            ))
         };
-        lines.push(Line::from(Span::styled(entry.clone(), style)));
+        lines.push(line);
         lines.push(Line::default());
     }
     Text::from(lines)
 }
 
-fn logo_lines(elapsed: Duration) -> Vec<Line<'static>> {
-    LOGO.iter()
-        .enumerate()
-        .map(|(row, line)| {
-            let mut spans = Vec::new();
-            let mut segment = String::new();
-            let mut active_style = Style::default().fg(PALETTE.bg);
-            for (column, character) in line.chars().enumerate() {
-                let visible = elapsed >= OUTER_REVEAL;
-                let center_bar =
-                    (5..=11).contains(&row) && column == 19 && center_bar_visible(elapsed);
-                let (display, style) = if !visible || (character == ' ' && !center_bar) {
-                    (' ', Style::default().fg(PALETTE.bg))
-                } else if character == '#' {
-                    ('█', Style::default().fg(PALETTE.red))
-                } else if character == '*' {
-                    ('█', logo_cell_style(row, column))
-                } else {
-                    ('█', Style::default().fg(PALETTE.logo_outer))
-                };
-                if style != active_style && !segment.is_empty() {
-                    spans.push(Span::styled(std::mem::take(&mut segment), active_style));
-                    active_style = style;
-                }
-                segment.push(display);
-            }
-            if !segment.is_empty() {
-                spans.push(Span::styled(segment, active_style));
-            }
-            Line::from(spans)
-        })
-        .collect()
-}
-
 pub(crate) fn input_cursor_visible(elapsed: Duration) -> bool {
     (elapsed.as_millis() / TYPE_CURSOR_HALF_PERIOD.as_millis()) % 2 == 0
-}
-
-fn minimal_logo_lines() -> Vec<Line<'static>> {
-    MINIMAL_LOGO
-        .iter()
-        .map(|line| {
-            Line::from(Span::styled(
-                (*line).to_owned(),
-                Style::default()
-                    .fg(PALETTE.red)
-                    .add_modifier(Modifier::BOLD),
-            ))
-        })
-        .collect()
 }
 
 pub(crate) fn logo_cell_visible(row: usize, column: usize, elapsed: Duration) -> bool {

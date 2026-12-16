@@ -276,7 +276,7 @@ impl App {
             }
             return;
         }
-        if key.code == KeyCode::Char('p')
+        if (key.code == KeyCode::Char('p') || key.code == KeyCode::Char('k'))
             && key.modifiers.contains(Modifiers::CONTROL)
             && self.input.is_empty()
         {
@@ -287,6 +287,15 @@ impl App {
                 "action=toggle_command_palette visible={}",
                 self.show_command_palette
             ));
+            return;
+        }
+        if key.code == KeyCode::Char('n')
+            && key.modifiers.contains(Modifiers::CONTROL)
+            && self.input.is_empty()
+            && !matches!(self.phase, Phase::Running)
+        {
+            input_trace("action=new_session_ctrl_n");
+            self.apply_wrapper_result(wrapper.submit(UserRequest::StartSession, Instant::now()));
             return;
         }
         if self.show_command_palette {
