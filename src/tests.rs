@@ -1342,7 +1342,9 @@ fn provider_list_payload_accepts_all_registered_lbe_provider_ids() {
         "ok": true,
         "providers": [
             "openai", "openai-native", "anthropic", "gemini", "vertex", "bedrock",
-            "ollama", "lmstudio", "openrouter", "opencode", "openai-compatible"
+            "ollama", "lmstudio", "openrouter", "opencode", "openai-compatible",
+            "mistral", "claude-code", "openai-codex-cli", "gemini-cli", "deepseek",
+            "groq", "together", "fireworks", "xai"
         ],
     }))
     .expect("registered LBE provider IDs should decode");
@@ -1360,6 +1362,15 @@ fn provider_list_payload_accepts_all_registered_lbe_provider_ids() {
             ProviderId::OpenRouter,
             ProviderId::OpenCode,
             ProviderId::OpenAiCompatible,
+            ProviderId::Mistral,
+            ProviderId::ClaudeCode,
+            ProviderId::OpenAiCodexCli,
+            ProviderId::GeminiCli,
+            ProviderId::DeepSeek,
+            ProviderId::Groq,
+            ProviderId::Together,
+            ProviderId::Fireworks,
+            ProviderId::XAi,
         ]
     );
 }

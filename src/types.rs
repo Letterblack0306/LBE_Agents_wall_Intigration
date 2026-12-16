@@ -495,6 +495,14 @@ pub(crate) enum ProviderId {
     Ollama,
     OpenRouter,
     OpenCode,
+    ClaudeCode,
+    OpenAiCodexCli,
+    GeminiCli,
+    DeepSeek,
+    Groq,
+    Together,
+    Fireworks,
+    XAi,
 }
 
 impl ProviderId {
@@ -512,6 +520,14 @@ impl ProviderId {
             Self::Ollama => "ollama",
             Self::OpenRouter => "openrouter",
             Self::OpenCode => "opencode",
+            Self::ClaudeCode => "claude-code",
+            Self::OpenAiCodexCli => "openai-codex-cli",
+            Self::GeminiCli => "gemini-cli",
+            Self::DeepSeek => "deepseek",
+            Self::Groq => "groq",
+            Self::Together => "together",
+            Self::Fireworks => "fireworks",
+            Self::XAi => "xai",
         }
     }
 
@@ -529,6 +545,14 @@ impl ProviderId {
             Self::Ollama => "Ollama",
             Self::OpenRouter => "OpenRouter",
             Self::OpenCode => "OpenCode",
+            Self::ClaudeCode => "Claude Code",
+            Self::OpenAiCodexCli => "OpenAI Codex CLI",
+            Self::GeminiCli => "Gemini CLI",
+            Self::DeepSeek => "DeepSeek",
+            Self::Groq => "Groq",
+            Self::Together => "Together",
+            Self::Fireworks => "Fireworks",
+            Self::XAi => "xAI",
         }
     }
 }

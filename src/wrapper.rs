@@ -4817,6 +4817,15 @@ pub(crate) fn parse_provider_list_payload(
                 "lmstudio" | "lm-studio" => Ok(ProviderId::LmStudio),
                 "openrouter" => Ok(ProviderId::OpenRouter),
                 "opencode" => Ok(ProviderId::OpenCode),
+                "mistral" => Ok(ProviderId::Mistral),
+                "claude-code" => Ok(ProviderId::ClaudeCode),
+                "openai-codex-cli" => Ok(ProviderId::OpenAiCodexCli),
+                "gemini-cli" => Ok(ProviderId::GeminiCli),
+                "deepseek" => Ok(ProviderId::DeepSeek),
+                "groq" => Ok(ProviderId::Groq),
+                "together" => Ok(ProviderId::Together),
+                "fireworks" => Ok(ProviderId::Fireworks),
+                "xai" => Ok(ProviderId::XAi),
                 "openai-compatible" => Ok(ProviderId::OpenAiCompatible),
                 _ => Err(LbeError::new(format!(
                     "provider.list returned unsupported provider: {value}"
@@ -4838,6 +4847,15 @@ fn parse_provider_id(value: &str) -> Result<ProviderId, LbeError> {
         "lmstudio" | "lm-studio" => Ok(ProviderId::LmStudio),
         "openrouter" => Ok(ProviderId::OpenRouter),
         "opencode" => Ok(ProviderId::OpenCode),
+        "mistral" => Ok(ProviderId::Mistral),
+        "claude-code" => Ok(ProviderId::ClaudeCode),
+        "openai-codex-cli" => Ok(ProviderId::OpenAiCodexCli),
+        "gemini-cli" => Ok(ProviderId::GeminiCli),
+        "deepseek" => Ok(ProviderId::DeepSeek),
+        "groq" => Ok(ProviderId::Groq),
+        "together" => Ok(ProviderId::Together),
+        "fireworks" => Ok(ProviderId::Fireworks),
+        "xai" => Ok(ProviderId::XAi),
         "openai-compatible" => Ok(ProviderId::OpenAiCompatible),
         other => Err(LbeError::new(format!(
             "session_context returned unsupported provider: {other}"

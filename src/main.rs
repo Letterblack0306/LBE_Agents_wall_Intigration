@@ -201,6 +201,14 @@ fn parse_model(value: &str) -> io::Result<types::ModelRef> {
         "ollama" => types::ProviderId::Ollama,
         "openrouter" => types::ProviderId::OpenRouter,
         "opencode" => types::ProviderId::OpenCode,
+        "claude-code" => types::ProviderId::ClaudeCode,
+        "openai-codex-cli" => types::ProviderId::OpenAiCodexCli,
+        "gemini-cli" => types::ProviderId::GeminiCli,
+        "deepseek" => types::ProviderId::DeepSeek,
+        "groq" => types::ProviderId::Groq,
+        "together" => types::ProviderId::Together,
+        "fireworks" => types::ProviderId::Fireworks,
+        "xai" => types::ProviderId::XAi,
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
