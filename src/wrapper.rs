@@ -4228,9 +4228,7 @@ impl RealLbeWrapper {
                 .and_then(serde_json::Value::as_str)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
-                .ok_or_else(|| {
-                    LbeError::new("workspace.patch escalated without an approval ID")
-                })?;
+                .ok_or_else(|| LbeError::new("workspace.patch escalated without an approval ID"))?;
             let rationale = payload
                 .get("error_message")
                 .and_then(serde_json::Value::as_str)
