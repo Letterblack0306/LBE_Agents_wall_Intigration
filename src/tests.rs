@@ -1693,6 +1693,86 @@ fn allowed_patch_submits_the_retained_payload_exactly_once() {
 }
 
 #[test]
+fn directly_allowed_patch_submits_without_authorization_required() {
+    // The wall evaluation can answer ALLOW immediately: approval_id is null
+    // in the payload and surfaces as "" with NO preceding
+    // AuthorizationRequired event, so nothing ever stamped the pending
+    // patch. The resolution answering our outstanding request must stamp
+    // it and release the retained payload exactly once; previously this
+    // verdict was dropped and the review deadlocked in
+    // AUTHORIZATION PENDING forever.
+    let mut app = App::default();
+    let mut wrapper = RecordingWrapper::new();
+    app.handle_command("/patch file.txt expected replacement", &mut wrapper);
+    app.submit_or_approve(&mut wrapper, Instant::now());
+
+    app.reduce_lbe_event(LbeEvent::AuthorizationResolved {
+        operation_id: "tui.authorization:sess-1:1".to_owned(),
+        approval_id: String::new(),
+        verdict: "ALLOW".to_owned(),
+        rationale: "Capability is already authorized by the active runtime policy.".to_owned(),
+    });
+
+    app.continue_authorized_patch(&mut wrapper, Instant::now());
+    app.continue_authorized_patch(&mut wrapper, Instant::now());
+
+    assert_eq!(wrapper.requests.len(), 2);
+    assert!(matches!(
+        wrapper.requests.get(1),
+        Some(UserRequest::PatchWorkspace { path, content, expected_sha256 })
+            if path == "file.txt" && content == "replacement" && expected_sha256 == "expected"
+    ));
+    assert!(app.pending_patch.is_none());
+    assert_eq!(app.phase, Phase::Running);
+}
+
+#[test]
+fn directly_denied_patch_clears_review_without_submitting() {
+    // A direct DENY (again with no AuthorizationRequired first) must end
+    // the review as Rejected instead of leaving the patch stuck pending.
+    let mut app = App::default();
+    let mut wrapper = RecordingWrapper::new();
+    app.handle_command("/patch file.txt expected replacement", &mut wrapper);
+    app.submit_or_approve(&mut wrapper, Instant::now());
+
+    app.reduce_lbe_event(LbeEvent::AuthorizationResolved {
+        operation_id: "tui.authorization:sess-1:1".to_owned(),
+        approval_id: String::new(),
+        verdict: "DENY".to_owned(),
+        rationale: "policy denied".to_owned(),
+    });
+
+    app.continue_authorized_patch(&mut wrapper, Instant::now());
+
+    assert_eq!(wrapper.requests.len(), 1);
+    assert!(app.pending_patch.is_none());
+    assert_eq!(app.phase, Phase::Rejected);
+}
+
+#[test]
+fn cancelled_patch_cannot_be_released_by_a_late_allow() {
+    // Esc cancels the review and drops the pending patch together with its
+    // outstanding-request flag; a late ALLOW answering the cancelled
+    // request must not resurrect or submit the mutation.
+    let mut app = App::default();
+    let mut wrapper = RecordingWrapper::new();
+    app.handle_command("/patch file.txt expected replacement", &mut wrapper);
+    app.submit_or_approve(&mut wrapper, Instant::now());
+    app.dismiss_or_reject(&mut wrapper);
+
+    app.reduce_lbe_event(LbeEvent::AuthorizationResolved {
+        operation_id: "tui.authorization:sess-1:1".to_owned(),
+        approval_id: String::new(),
+        verdict: "ALLOW".to_owned(),
+        rationale: "late approval".to_owned(),
+    });
+    app.continue_authorized_patch(&mut wrapper, Instant::now());
+
+    assert_eq!(wrapper.requests.len(), 1);
+    assert!(app.pending_patch.is_none());
+}
+
+#[test]
 fn denied_or_escalated_patch_waits_without_submitting_mutation() {
     let mut denied = App::default();
     let mut denied_wrapper = RecordingWrapper::new();

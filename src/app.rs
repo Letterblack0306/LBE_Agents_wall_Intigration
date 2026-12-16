@@ -127,6 +127,14 @@ pub(crate) fn command_palette_commands() -> &'static [(&'static str, &'static st
 pub(crate) struct PendingPatch {
     pub(crate) operation_id: Option<String>,
     pub(crate) approval_id: Option<String>,
+    /// True while the `RequestAuthorization` submitted for this patch has
+    /// not been answered yet. Set when the pending patch is created (the
+    /// Enter keypress that submits the request) and cleared by the first
+    /// authorization event that stamps the patch. A directly-allowed
+    /// evaluation (`ALLOW` with no approval ID) arrives as
+    /// `AuthorizationResolved` with no preceding `AuthorizationRequired`,
+    /// so this flag is what proves the verdict answers our request.
+    pub(crate) authorization_requested: bool,
     pub(crate) path: String,
     pub(crate) expected_sha256: String,
     pub(crate) content: String,
@@ -480,6 +488,7 @@ impl App {
                 self.pending_patch = Some(PendingPatch {
                     operation_id: None,
                     approval_id: None,
+                    authorization_requested: true,
                     path: path.clone(),
                     expected_sha256: expected_sha256.clone(),
                     content: replacement_content.clone(),
@@ -1687,6 +1696,7 @@ impl App {
                 if let Some(pending_patch) = self.pending_patch.as_mut() {
                     pending_patch.operation_id = Some(operation_id.clone());
                     pending_patch.approval_id = Some(approval_id.clone());
+                    pending_patch.authorization_requested = false;
                 }
                 self.last_authorization_operation_id = Some(operation_id.clone());
                 self.last_authorization_approval_id = Some(approval_id.clone());
@@ -1708,10 +1718,31 @@ impl App {
                 if verdict != "ALLOW" {
                     self.record_audit_finding("Authorization", format!("{verdict}: {rationale}"));
                 }
-                if let Some(pending_patch) = &self.pending_patch {
-                    if pending_patch.operation_id.as_deref() != Some(operation_id.as_str())
-                        || pending_patch.approval_id.as_deref() != Some(approval_id.as_str())
-                    {
+                if let Some(pending_patch) = self.pending_patch.as_mut() {
+                    if pending_patch.operation_id.is_some() {
+                        // Approval flow: an AuthorizationRequired event already
+                        // stamped this patch, so only the matching resolution
+                        // (after the user approves) may release it.
+                        if pending_patch.operation_id.as_deref() != Some(operation_id.as_str())
+                            || pending_patch.approval_id.as_deref() != Some(approval_id.as_str())
+                        {
+                            return;
+                        }
+                    } else if pending_patch.authorization_requested {
+                        // Direct-verdict flow: the wall evaluation answered
+                        // ALLOW/DENY immediately (approval_id null, surfaced
+                        // as ""), so no AuthorizationRequired ever stamped
+                        // the patch. This verdict is the answer to the
+                        // outstanding request; stamp the patch from it so
+                        // continue_authorized_patch's identity check passes.
+                        // Without this the ALLOW was dropped here and the
+                        // patch review deadlocked in AUTHORIZATION PENDING.
+                        pending_patch.operation_id = Some(operation_id.clone());
+                        pending_patch.approval_id = Some(approval_id.clone());
+                        pending_patch.authorization_requested = false;
+                    } else {
+                        // No authorization was requested for this patch; a
+                        // stale or foreign resolution must not release it.
                         return;
                     }
                 }
