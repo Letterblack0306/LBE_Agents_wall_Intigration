@@ -1022,6 +1022,15 @@ impl App {
                 self.record_audit_finding("Runtime", message.clone());
                 self.transcript
                     .push(format!("LBE WRAPPER ERROR  {message}"));
+                // A wrapper error is terminal for the in-flight request
+                // (the worker reports it instead of tool events), so release
+                // the composer and drop any retained patch payload instead
+                // of leaving the UI locked in Running forever.
+                if self.active_execution_id.is_some() {
+                    self.active_execution_id = None;
+                    self.pending_patch = None;
+                    self.phase = Phase::Welcome;
+                }
             }
             LbeEvent::SessionStarted { session_id } => {
                 self.transcript.clear();

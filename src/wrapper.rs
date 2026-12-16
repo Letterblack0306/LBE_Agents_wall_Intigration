@@ -4938,9 +4938,23 @@ fn parse_provider_id(value: &str) -> Result<ProviderId, LbeError> {
     }
 }
 
-fn next_real_operation_ordinal() -> u64 {
-    static NEXT_REAL_OPERATION: AtomicU64 = AtomicU64::new(1);
-    NEXT_REAL_OPERATION.fetch_add(1, Ordering::Relaxed)
+pub(crate) fn next_real_operation_ordinal() -> u64 {
+    // Operation IDs are persisted by the wall (governed_operations) and
+    // bind approval to the exact request fingerprint. A per-process counter
+    // restarting at 1 collides with operations persisted by earlier client
+    // processes: the wall then rejects the new request as an identity/
+    // fingerprint mismatch for the old operation. Seed the counter with
+    // process identity + start time so IDs are unique across restarts.
+    static NEXT_REAL_OPERATION: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+    let counter = NEXT_REAL_OPERATION.get_or_init(|| {
+        let pid = std::process::id() as u64;
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0);
+        AtomicU64::new((pid << 32) | (millis & 0xffff_ffff))
+    });
+    counter.fetch_add(1, Ordering::Relaxed)
 }
 impl LbeWrapper for RealLbeWrapper {
     fn snapshot(&self) -> LbeSnapshot {

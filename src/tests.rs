@@ -1870,6 +1870,51 @@ fn cancelled_patch_cannot_be_released_by_a_late_allow() {
 }
 
 #[test]
+fn wrapper_error_releases_running_composer_and_drops_pending_patch() {
+    // A wrapper failure (e.g. the wall rejecting a patch response) is
+    // terminal for the in-flight request: the composer must leave Running
+    // and the retained payload must be dropped, not locked forever.
+    let mut app = App::default();
+    let mut wrapper = RecordingWrapper::new();
+    app.handle_command("/patch file.txt expected replacement", &mut wrapper);
+    app.submit_or_approve(&mut wrapper, Instant::now());
+    app.reduce_lbe_event(LbeEvent::AuthorizationResolved {
+        operation_id: "tui.authorization:sess-1:1".to_owned(),
+        approval_id: String::new(),
+        verdict: "ALLOW".to_owned(),
+        rationale: "already authorized".to_owned(),
+    });
+    app.continue_authorized_patch(&mut wrapper, Instant::now());
+    app.reduce_lbe_event(LbeEvent::ExecutionStarted {
+        execution_id: "exec_tui.workspace.patch:sess-1:2".to_owned(),
+    });
+    assert_eq!(app.phase, Phase::Running);
+    assert!(app.pending_patch.is_some());
+
+    app.reduce_lbe_event(LbeEvent::WrapperError {
+        message: "workspace.patch response identity mismatch".to_owned(),
+    });
+
+    assert_eq!(app.phase, Phase::Welcome);
+    assert!(app.active_execution_id.is_none());
+    assert!(app.pending_patch.is_none());
+}
+
+#[test]
+fn real_operation_ordinals_are_seeded_above_32_bits() {
+    // Seeded with (pid << 32) | millis so IDs minted by a fresh client
+    // process cannot collide with governed operations persisted by an
+    // earlier process (whose counter restarted at 1).
+    let first = crate::wrapper::next_real_operation_ordinal();
+    let second = crate::wrapper::next_real_operation_ordinal();
+    assert!(first > 0xffff_ffff, "ordinal seed lost: {first}");
+    assert!(
+        second > first,
+        "ordinals must increase: {first} -> {second}"
+    );
+}
+
+#[test]
 fn denied_or_escalated_patch_waits_without_submitting_mutation() {
     let mut denied = App::default();
     let mut denied_wrapper = RecordingWrapper::new();
