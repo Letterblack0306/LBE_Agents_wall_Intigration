@@ -170,18 +170,22 @@ impl WrapperClient {
 
     pub(crate) fn shutdown(mut self) {
         let _ = self.requests.send(WorkerCommand::Shutdown);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        // Deliberately do not join: the worker may be blocked inside a
+        // synchronous wall subprocess (`Command::output`) for tens of
+        // seconds, and joining would hang clean exit long after the user
+        // asked to quit. Dropping the handle detaches the thread; process
+        // termination reaps it, and the queued Shutdown lets an idle
+        // worker exit immediately.
+        self.worker.take();
     }
 }
 
 impl Drop for WrapperClient {
     fn drop(&mut self) {
         let _ = self.requests.send(WorkerCommand::Shutdown);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        // Detach rather than join for the same reason as `shutdown`:
+        // a worker blocked in a subprocess must not hang process exit.
+        self.worker.take();
     }
 }
 
