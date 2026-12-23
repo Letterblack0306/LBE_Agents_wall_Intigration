@@ -1143,6 +1143,7 @@ pub(crate) fn mock_diagnostics() -> Vec<DiagnosticCheck> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MockPanel {
+    Context,
     Account,
     Activity,
     Provider,

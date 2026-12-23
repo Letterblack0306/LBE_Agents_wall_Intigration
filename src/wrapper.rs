@@ -93,8 +93,16 @@ impl WrapperClient {
         let worker = thread::spawn(move || {
             let mut wrapper: Box<dyn LbeWrapper> = if use_real_runtime {
                 let mut real = RealLbeWrapper::default();
-                if let Err(error) = real.attach() {
-                    let _ = message_tx.send(WorkerMessage::Error(error));
+                // A clean disconnected launch is a designed state: only attach
+                // when a concrete session id was supplied. Starting a new
+                // session through `/new` performs its own attach after
+                // `session.create`.
+                let has_session = std::env::var_os("LBE_SESSION_ID")
+                    .is_some_and(|value| !value.is_empty());
+                if has_session {
+                    if let Err(error) = real.attach() {
+                        let _ = message_tx.send(WorkerMessage::Error(error));
+                    }
                 }
                 Box::new(real)
             } else {
@@ -1611,6 +1619,15 @@ impl LbeWrapper for MockLbeWrapper {
 /// mutation-bearing requests return errors.
 ///
 /// This is the Milestone A (P1) read-only-attachment skeleton.
+/// Background provider-catalog probe result. It is delivered to the wrapper
+/// worker through a channel so the worker can keep accepting prompts while
+/// provider list/health subprocesses run.
+pub(crate) struct ProviderCatalogRefresh {
+    pub(crate) provider_ids: Vec<ProviderId>,
+    pub(crate) providers: Vec<ProviderProjection>,
+    pub(crate) models: Vec<ModelDescriptor>,
+}
+
 pub(crate) struct RealLbeWrapper {
     snapshot: LbeSnapshot,
     connection: RuntimeConnection,
@@ -1631,6 +1648,7 @@ pub(crate) struct RealLbeWrapper {
     /// patch payload is submitted.
     patch_retry_operation: Option<(String, String, String, String)>,
     pending_events: VecDeque<LbeEvent>,
+    pending_provider_refresh: Option<Receiver<Result<ProviderCatalogRefresh, String>>>,
 }
 
 pub(crate) fn executed_receipt_id(
@@ -1796,6 +1814,61 @@ pub(crate) fn workspace_search_results(payload: &serde_json::Value) -> Result<()
     Ok(())
 }
 
+pub(crate) fn workspace_search_projection(
+    payload: &serde_json::Value,
+    query: &str,
+    evidence_ref: Option<String>,
+    receipt_id: Option<String>,
+) -> Result<WorkspaceSearch, LbeError> {
+    workspace_search_results(payload)?;
+    let output = workspace_output(payload);
+    let results = output["results"].as_array().cloned().unwrap_or_default();
+    Ok(WorkspaceSearch {
+        query: query.to_owned(),
+        indexed_result_count: output["indexed_result_count"].as_u64().unwrap_or_default(),
+        current_result_count: output["current_result_count"].as_u64().unwrap_or_default(),
+        results,
+        evidence_ref,
+        receipt_id,
+    })
+}
+
+pub(crate) fn workspace_glob_projection(
+    payload: &serde_json::Value,
+    pattern: &str,
+    evidence_ref: Option<String>,
+    receipt_id: Option<String>,
+) -> Result<WorkspaceGlob, LbeError> {
+    workspace_glob_matches(payload)?;
+    let output = workspace_output(payload);
+    let matches = output["matches"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| WorkspaceGlobMatch {
+                    path: item
+                        .get("path")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    entry_type: item
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("file")
+                        .to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(WorkspaceGlob {
+        pattern: pattern.to_owned(),
+        matches,
+        evidence_ref,
+        receipt_id,
+    })
+}
+
 pub(crate) fn workspace_patch_result(
     payload: &serde_json::Value,
 ) -> Result<(String, bool, bool, u64, String, String, String), LbeError> {
@@ -1867,18 +1940,33 @@ impl RealLbeWrapper {
         let target_workspace = std::env::var_os("LBE_TARGET_WORKSPACE").map(PathBuf::from);
         let wall_database = std::env::var_os("LBE_WALL_DATABASE").map(PathBuf::from);
         let provider_config = std::env::var_os("LBE_PROVIDER_CONFIG").map(PathBuf::from);
-        let capability_registry = std::env::var_os("LBE_CAPABILITY_REGISTRY").map(PathBuf::from);
-        let session_id =
-            std::env::var_os("LBE_SESSION_ID").map(|value| value.to_string_lossy().into_owned());
-        let task_id =
-            std::env::var_os("LBE_TASK_ID").map(|value| value.to_string_lossy().into_owned());
+        let capability_registry = std::env::var_os("LBE_CAPABILITY_REGISTRY")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let wall_root = wall_root.as_ref()?;
+                let default = wall_root.join("state").join("capability-registry.json");
+                default.is_file().then_some(default)
+            });
+        let session_id = std::env::var_os("LBE_SESSION_ID")
+            .map(|value| value.to_string_lossy().into_owned())
+            .filter(|value| !value.trim().is_empty());
+        let task_id = std::env::var_os("LBE_TASK_ID")
+            .map(|value| value.to_string_lossy().into_owned())
+            .filter(|value| !value.trim().is_empty());
         let connection = RuntimeConnection::Disconnected;
 
         let mut snapshot = LbeSnapshot::default();
         snapshot.connection = connection;
         snapshot.runtime_mode = RuntimeMode::Local;
         snapshot.runtime_id = None;
+        snapshot.lineage = SessionLineage {
+            root_session_id: String::new(),
+            parent_session_id: None,
+            origin: SessionOrigin::User,
+        };
         snapshot.session_id = None;
+        snapshot.sessions = Vec::new();
         snapshot.session_state = SessionStatus::Idle;
         snapshot.turn_id = None;
         snapshot.workspace_id = None;
@@ -1886,6 +1974,8 @@ impl RealLbeWrapper {
         snapshot.model_id = String::new();
         snapshot.model_family = String::new();
         snapshot.effort_label = None;
+        snapshot.context_used = 0;
+        snapshot.context_capacity = 0;
         snapshot.execution_status = None;
         snapshot.providers = Vec::new();
         snapshot.models = Vec::new();
@@ -1910,6 +2000,7 @@ impl RealLbeWrapper {
             pending_authorization: None,
             patch_retry_operation: None,
             pending_events: VecDeque::new(),
+            pending_provider_refresh: None,
         }
     }
 
@@ -2303,6 +2394,7 @@ impl RealLbeWrapper {
         }
         self.snapshot.runtime_mode = RuntimeMode::Local;
         self.snapshot.connection = RuntimeConnection::Connected;
+        self.snapshot.attached_client_count = 1;
         self.connection = RuntimeConnection::Connected;
 
         // Step 13 — emit attachment and snapshot events
@@ -2328,6 +2420,7 @@ impl RealLbeWrapper {
         self.snapshot.connection = RuntimeConnection::Disconnected;
         self.snapshot.runtime_id = None;
         self.snapshot.turn_id = None;
+        self.snapshot.attached_client_count = 0;
         self.pending_events
             .push_back(LbeEvent::RuntimeAttachmentUpdated {
                 connection: RuntimeConnection::Disconnected,
@@ -2362,6 +2455,7 @@ impl RealLbeWrapper {
             self.snapshot.connection = RuntimeConnection::Lost;
             self.snapshot.runtime_id = None;
             self.snapshot.turn_id = None;
+            self.snapshot.attached_client_count = 0;
             self.pending_events
                 .push_back(LbeEvent::RuntimeAttachmentUpdated {
                     connection: RuntimeConnection::Lost,
@@ -2505,10 +2599,20 @@ impl RealLbeWrapper {
             .wall_root
             .clone()
             .ok_or_else(|| LbeError::new("LBE_WALL_ROOT is not configured"))?;
-        let registry = self
-            .capability_registry
-            .clone()
-            .ok_or_else(|| LbeError::new("LBE_CAPABILITY_REGISTRY is not configured"))?;
+        let registry = match self.capability_registry.clone() {
+            Some(path) => path,
+            None => {
+                // No capability registry is configured: project the empty,
+                // honest metadata surface instead of surfacing a raw wrapper
+                // error in the conversation transcript.
+                self.pending_events
+                    .push_back(LbeEvent::McpRegistryUpdated {
+                        schema_version: 0,
+                        integrations: Vec::new(),
+                    });
+                return Ok(());
+            }
+        };
         let python = std::env::var_os("LBE_WALL_PYTHON")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("python"));
@@ -2728,95 +2832,68 @@ impl RealLbeWrapper {
         let python = std::env::var_os("LBE_WALL_PYTHON")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("python"));
-        let output = configured_lbe_command(&python, &wall_root)
-            .current_dir(&wall_root)
-            .args([
-                "-m",
-                "lbe_guard_inspector.product_entry",
-                "--format",
-                "json",
-                "provider",
-                "list",
-            ])
-            .output()
-            .map_err(|error| LbeError::new(format!("provider discovery failed: {error}")))?;
-        if !output.status.success() {
-            return Err(LbeError::new(format!(
-                "provider discovery exited unsuccessfully: {}",
-                output.status
-            )));
-        }
-        let stdout = String::from_utf8(output.stdout)
-            .map_err(|_| LbeError::new("provider discovery stdout was not UTF-8"))?;
-        let payload: serde_json::Value = serde_json::from_str(&stdout)
-            .map_err(|error| LbeError::new(format!("invalid provider.list JSON: {error}")))?;
-        let provider_ids = parse_provider_list_payload(&payload)?;
-        let checks = provider_ids
-            .iter()
-            .filter_map(|provider_id| {
-                let provider_config = self.provider_config.as_ref()?;
-                let output = configured_lbe_command(&python, &wall_root)
-                    .current_dir(&wall_root)
-                    .args([
-                        "-m",
-                        "lbe_guard_inspector.product_entry",
-                        "provider",
-                        "check",
-                        "--provider",
-                        provider_id.cli_name(),
-                        "--provider-config",
-                    ])
-                    .arg(provider_config)
-                    .output()
-                    .ok()?;
-                let payload = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()?;
-                Some((*provider_id, payload))
-            })
-            .collect::<Vec<_>>();
-        let providers = provider_ids
-            .iter()
-            .map(|provider_id| {
-                let checked = checks
-                    .iter()
-                    .find(|(checked_id, _)| checked_id == provider_id)
-                    .and_then(|(_, payload)| parse_provider_check_status(payload).ok());
-                ProviderProjection {
-                    provider_id: *provider_id,
-                    auth_state: match checked.as_deref() {
-                        Some("READY") => AuthState::Ready,
-                        Some(_) => AuthState::Error,
-                        None if self.provider_config.is_some() => AuthState::Error,
-                        None => AuthState::NotConfigured,
-                    },
-                    health: match checked.as_deref() {
-                        Some("READY") => ProviderHealth::Ready,
-                        Some(_) => ProviderHealth::Error,
-                        None if self.provider_config.is_some() => ProviderHealth::Error,
-                        None => ProviderHealth::Unknown,
-                    },
-                    is_local: false,
-                }
-            })
-            .collect::<Vec<_>>();
-        let models = checks
-            .iter()
-            .filter_map(|(provider_id, payload)| {
-                parse_provider_check_payload(payload, *provider_id).ok()
-            })
-            .collect::<Vec<_>>();
-        self.snapshot.providers = providers.clone();
-        self.snapshot.models = models.clone();
+        let provider_config = self.provider_config.clone();
+        self.start_provider_refresh(move || {
+            fetch_provider_catalog(&wall_root, &python, provider_config.as_deref())
+        });
+        Ok(())
+    }
+
+    fn start_provider_refresh<F>(&mut self, load: F)
+    where
+        F: FnOnce() -> Result<ProviderCatalogRefresh, LbeError> + Send + 'static,
+    {
+        let (sender, receiver) = mpsc::channel();
+        self.pending_provider_refresh = Some(receiver);
         self.pending_events
             .push_back(LbeEvent::ProviderDiscoveryStarted);
-        self.pending_events
-            .push_back(LbeEvent::ProviderCatalogDiscovered { providers });
-        self.pending_events
-            .push_back(LbeEvent::ModelCatalogDiscovered { models });
-        self.pending_events
-            .push_back(LbeEvent::ProviderDiscoveryCompleted {
-                providers: provider_ids,
-            });
-        Ok(())
+        thread::spawn(move || {
+            let result = load().map_err(|error| error.message);
+            let _ = sender.send(result);
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_provider_refresh_for_test<F>(&mut self, load: F)
+    where
+        F: FnOnce() -> Result<ProviderCatalogRefresh, LbeError> + Send + 'static,
+    {
+        self.start_provider_refresh(load);
+    }
+
+    fn drain_provider_refresh(&mut self) {
+        let result = match self.pending_provider_refresh.as_ref() {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err("provider discovery stopped before completion".to_owned())
+                }
+            },
+            None => return,
+        };
+        self.pending_provider_refresh = None;
+        match result {
+            Ok(ProviderCatalogRefresh {
+                provider_ids,
+                providers,
+                models,
+            }) => {
+                self.snapshot.providers = providers.clone();
+                self.snapshot.models = models.clone();
+                self.pending_events
+                    .push_back(LbeEvent::ProviderCatalogDiscovered { providers });
+                self.pending_events
+                    .push_back(LbeEvent::ModelCatalogDiscovered { models });
+                self.pending_events
+                    .push_back(LbeEvent::ProviderDiscoveryCompleted {
+                        providers: provider_ids,
+                    });
+            }
+            Err(message) => self
+                .pending_events
+                .push_back(LbeEvent::WrapperError { message }),
+        }
     }
 
     fn validate_real_provider(&mut self, provider_id: ProviderId) -> Result<(), LbeError> {
@@ -2999,7 +3076,6 @@ impl RealLbeWrapper {
     }
 
     fn create_real_session(&mut self) -> Result<(), LbeError> {
-        self.require_connected()?;
         let wall_root = self
             .wall_root
             .clone()
@@ -3012,20 +3088,52 @@ impl RealLbeWrapper {
             .wall_database
             .clone()
             .ok_or_else(|| LbeError::new("LBE_WALL_DATABASE is not configured"))?;
-        let workspace_id = self
-            .snapshot
-            .workspace_id
-            .clone()
-            .ok_or_else(|| LbeError::new("authoritative workspace identity is unavailable"))?;
+        let python = std::env::var_os("LBE_WALL_PYTHON")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("python"));
+        let workspace_id = match self.snapshot.workspace_id.clone() {
+            Some(id) if !id.trim().is_empty() => id,
+            _ => {
+                let pt_output = configured_lbe_command(&python, &wall_root)
+                    .current_dir(&wall_root)
+                    .args([
+                        "-m",
+                        "lbe_guard_inspector.product_entry",
+                        "export",
+                        "project_truth",
+                        "--workspace",
+                    ])
+                    .arg(&target)
+                    .args(["--format", "json"])
+                    .output()
+                    .map_err(|error| {
+                        LbeError::new(format!("project_truth process launch failed: {error}"))
+                    })?;
+                if !pt_output.status.success() {
+                    return Err(LbeError::new(format!(
+                        "project_truth process exited unsuccessfully: {}",
+                        pt_output.status
+                    )));
+                }
+                let pt_stdout = String::from_utf8(pt_output.stdout)
+                    .map_err(|_| LbeError::new("project_truth stdout was not UTF-8"))?;
+                if pt_stdout.trim().is_empty() {
+                    return Err(LbeError::new("project_truth stdout was empty"));
+                }
+                let project_truth: ProjectTruthProjection = serde_json::from_str(&pt_stdout)
+                    .map_err(|error| {
+                        LbeError::new(format!("invalid project_truth JSON: {error}"))
+                    })?;
+                validate_project_truth(&project_truth, &target)?;
+                project_truth.workspace_id
+            }
+        };
         let session_id = format!("tui-{}", next_real_operation_ordinal());
         let mode = match self.snapshot.active_mode {
             AgentMode::Build => "coding",
             AgentMode::Audit => "audit",
             AgentMode::Plan => "investigation",
         };
-        let python = std::env::var_os("LBE_WALL_PYTHON")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("python"));
         let output = configured_lbe_command(&python, &wall_root)
             .current_dir(&wall_root)
             .args([
@@ -3123,15 +3231,23 @@ impl RealLbeWrapper {
             .args([
                 "-m",
                 "lbe_guard_inspector.product_entry",
+                "--format",
+                "json",
                 "session",
                 "list",
                 "--database",
             ])
             .arg(database)
             .args(["--project-workspace-id", &workspace_id, "--limit", "500"])
-            .args(["--format", "json"])
             .output()
             .map_err(|error| LbeError::new(format!("session listing failed: {error}")))?;
+        if !output.status.success() && output.stdout.is_empty() {
+            return Err(LbeError::new(format!(
+                "session.list failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim().chars().take(300).collect::<String>()
+            )));
+        }
         let payload = parse_workspace_payload(&output.stdout, "session.list")?;
         if !output.status.success() || payload.get("ok") != Some(&serde_json::Value::Bool(true)) {
             let message = payload
@@ -3643,19 +3759,57 @@ impl RealLbeWrapper {
                 LbeError::new(format!("workspace.read process launch failed: {error}"))
             })?;
 
-        let payload = parse_workspace_payload(&output.stdout, "workspace.read")?;
+        // ExecutionStarted/ToolStarted have already been queued. From here on,
+        // every failure must produce a correlated ToolFailed so the composer is
+        // released instead of staying wedged in Phase::Running.
+        let payload = match parse_workspace_payload(&output.stdout, "workspace.read") {
+            Ok(payload) => payload,
+            Err(error) => {
+                self.pending_events.push_back(LbeEvent::ToolFailed {
+                    execution_id,
+                    tool_call_id,
+                    message: format!("workspace.read failed for {path}: {}", error.message),
+                });
+                return Ok(());
+            }
+        };
         if payload
             .get("operation_id")
             .and_then(serde_json::Value::as_str)
             != Some(operation_id.as_str())
             || payload.get("tool_id").and_then(serde_json::Value::as_str) != Some("workspace.read")
         {
-            return Err(LbeError::new("workspace.read response identity mismatch"));
+            self.pending_events.push_back(LbeEvent::ToolFailed {
+                execution_id,
+                tool_call_id,
+                message: format!("workspace.read response identity mismatch for {path}"),
+            });
+            return Ok(());
         }
 
-        let status = governed_response_status(&payload, "workspace.read")?;
+        let status = match governed_response_status(&payload, "workspace.read") {
+            Ok(status) => status,
+            Err(error) => {
+                self.pending_events.push_back(LbeEvent::ToolFailed {
+                    execution_id,
+                    tool_call_id,
+                    message: format!("workspace.read failed for {path}: {}", error.message),
+                });
+                return Ok(());
+            }
+        };
         if output.status.success() && status == "EXECUTED" {
-            let receipt_id = executed_receipt_id(&payload, "workspace.read")?;
+            let receipt_id = match executed_receipt_id(&payload, "workspace.read") {
+                Ok(receipt_id) => receipt_id,
+                Err(error) => {
+                    self.pending_events.push_back(LbeEvent::ToolFailed {
+                        execution_id,
+                        tool_call_id,
+                        message: format!("workspace.read failed for {path}: {}", error.message),
+                    });
+                    return Ok(());
+                }
+            };
             let evidence_ref = payload
                 .get("evidence")
                 .and_then(serde_json::Value::as_array)
@@ -3663,7 +3817,17 @@ impl RealLbeWrapper {
                 .and_then(|item| item.get("ref"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
-            let (content, content_sha256) = workspace_read_content(&payload)?;
+            let (content, content_sha256) = match workspace_read_content(&payload) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.pending_events.push_back(LbeEvent::ToolFailed {
+                        execution_id,
+                        tool_call_id,
+                        message: format!("workspace.read failed for {path}: {}", error.message),
+                    });
+                    return Ok(());
+                }
+            };
             self.pending_events.push_back(LbeEvent::WorkspaceReadReady {
                 path: path.to_owned(),
                 content,
@@ -3918,7 +4082,6 @@ impl RealLbeWrapper {
         }
         let status = governed_response_status(&payload, "workspace.glob")?;
         if output.status.success() && status == "EXECUTED" {
-            workspace_glob_matches(&payload)?;
             let evidence_ref = payload
                 .get("evidence")
                 .and_then(serde_json::Value::as_array)
@@ -3927,6 +4090,14 @@ impl RealLbeWrapper {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
             let receipt_id = executed_receipt_id(&payload, "workspace.glob")?;
+            let result = workspace_glob_projection(
+                &payload,
+                pattern,
+                evidence_ref.clone(),
+                Some(receipt_id.clone()),
+            )?;
+            self.pending_events
+                .push_back(LbeEvent::WorkspaceGlobReady { result });
             self.pending_events.push_back(LbeEvent::ToolCompleted {
                 execution_id: execution_id.clone(),
                 tool_call_id,
@@ -4043,7 +4214,6 @@ impl RealLbeWrapper {
         }
         let status = governed_response_status(&payload, "workspace.search")?;
         if output.status.success() && status == "EXECUTED" {
-            workspace_search_results(&payload)?;
             let evidence_ref = payload
                 .get("evidence")
                 .and_then(serde_json::Value::as_array)
@@ -4052,6 +4222,14 @@ impl RealLbeWrapper {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
             let receipt_id = executed_receipt_id(&payload, "workspace.search")?;
+            let result = workspace_search_projection(
+                &payload,
+                query,
+                evidence_ref.clone(),
+                Some(receipt_id.clone()),
+            )?;
+            self.pending_events
+                .push_back(LbeEvent::WorkspaceSearchReady { result });
             self.pending_events.push_back(LbeEvent::ToolCompleted {
                 execution_id: execution_id.clone(),
                 tool_call_id,
@@ -4718,6 +4896,108 @@ fn parse_mcp_registry_payload(
     Ok((schema_version, integrations))
 }
 
+fn fetch_provider_catalog(
+    wall_root: &Path,
+    python: &Path,
+    provider_config: Option<&Path>,
+) -> Result<ProviderCatalogRefresh, LbeError> {
+    let output = configured_lbe_command(python, wall_root)
+        .current_dir(wall_root)
+        .args([
+            "-m",
+            "lbe_guard_inspector.product_entry",
+            "--format",
+            "json",
+            "provider",
+            "list",
+        ])
+        .output()
+        .map_err(|error| LbeError::new(format!("provider discovery failed: {error}")))?;
+    if !output.status.success() {
+        return Err(LbeError::new(format!(
+            "provider discovery exited unsuccessfully: {}",
+            output.status
+        )));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| LbeError::new("provider discovery stdout was not UTF-8"))?;
+    let payload: serde_json::Value = serde_json::from_str(&stdout)
+        .map_err(|error| LbeError::new(format!("invalid provider.list JSON: {error}")))?;
+    let provider_ids = parse_provider_list_payload(&payload)?;
+    // A single-provider configuration cannot validate unrelated providers.
+    let configured = provider_config
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|doc| doc.get("provider_id")?.as_str().map(str::to_owned));
+    let checks = provider_ids
+        .iter()
+        .filter(|id| provider_check_applies(configured.as_deref(), **id))
+        .filter_map(|provider_id| {
+            let provider_config = provider_config?;
+            let output = configured_lbe_command(python, wall_root)
+                .current_dir(wall_root)
+                .args([
+                    "-m",
+                    "lbe_guard_inspector.product_entry",
+                    "provider",
+                    "check",
+                    "--provider",
+                    provider_id.cli_name(),
+                    "--provider-config",
+                ])
+                .arg(provider_config)
+                .output()
+                .ok()?;
+            let payload = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()?;
+            Some((*provider_id, payload))
+        })
+        .collect::<Vec<_>>();
+    let providers = provider_ids
+        .iter()
+        .map(|provider_id| {
+            let checked = checks
+                .iter()
+                .find(|(checked_id, _)| checked_id == provider_id)
+                .and_then(|(_, payload)| parse_provider_check_status(payload).ok());
+            ProviderProjection {
+                provider_id: *provider_id,
+                auth_state: match checked.as_deref() {
+                    Some("READY") => AuthState::Ready,
+                    Some(_) => AuthState::Error,
+                    None
+                        if provider_config.is_some()
+                            && provider_check_applies(configured.as_deref(), *provider_id) =>
+                    {
+                        AuthState::Error
+                    }
+                    None => AuthState::NotConfigured,
+                },
+                health: match checked.as_deref() {
+                    Some("READY") => ProviderHealth::Ready,
+                    Some(_) => ProviderHealth::Error,
+                    None
+                        if provider_config.is_some()
+                            && provider_check_applies(configured.as_deref(), *provider_id) =>
+                    {
+                        ProviderHealth::Error
+                    }
+                    None => ProviderHealth::Unknown,
+                },
+                is_local: false,
+            }
+        })
+        .collect::<Vec<_>>();
+    let models = checks
+        .iter()
+        .filter_map(|(provider_id, payload)| parse_provider_check_payload(payload, *provider_id).ok())
+        .collect::<Vec<_>>();
+    Ok(ProviderCatalogRefresh {
+        provider_ids,
+        providers,
+        models,
+    })
+}
+
 fn parse_provider_check_status(payload: &serde_json::Value) -> Result<&str, LbeError> {
     if payload.get("ok").and_then(serde_json::Value::as_bool) != Some(true)
         || payload.get("action").and_then(serde_json::Value::as_str) != Some("provider.check")
@@ -4914,6 +5194,10 @@ pub(crate) fn parse_provider_list_payload(
         .collect()
 }
 
+pub(crate) fn provider_check_applies(configured: Option<&str>, id: ProviderId) -> bool {
+    configured.is_none_or(|name| name == id.cli_name())
+}
+
 fn parse_provider_id(value: &str) -> Result<ProviderId, LbeError> {
     match value.trim() {
         "openai" => Ok(ProviderId::OpenAi),
@@ -4983,10 +5267,7 @@ impl LbeWrapper for RealLbeWrapper {
                 self.require_connected()?;
                 self.attach()
             }
-            UserRequest::RefreshMcpRegistry => {
-                self.require_connected()?;
-                self.refresh_mcp_registry()
-            }
+            UserRequest::RefreshMcpRegistry => self.refresh_mcp_registry(),
             UserRequest::QueryBirdEye { tool, arguments } => self.query_birdeye(&tool, arguments),
             UserRequest::RefreshProviderCatalog => {
                 self.require_connected()?;
@@ -5061,11 +5342,14 @@ impl LbeWrapper for RealLbeWrapper {
     }
 
     fn poll_event(&mut self, _now: Instant) -> Result<Option<LbeEvent>, LbeError> {
+        self.drain_provider_refresh();
         Ok(self.pending_events.pop_front())
     }
 
     fn next_wake(&self, _now: Instant) -> Option<Duration> {
-        None
+        self.pending_provider_refresh
+            .as_ref()
+            .map(|_| Duration::from_millis(16))
     }
 }
 

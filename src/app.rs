@@ -49,6 +49,11 @@ pub(crate) struct App {
     pub(crate) show_shortcuts: bool,
     pub(crate) show_command_palette: bool,
     pub(crate) command_palette_index: usize,
+    pub(crate) command_palette_query: String,
+    pub(crate) log_search_active: bool,
+    pub(crate) log_search_query: String,
+    pub(crate) show_stop_all_confirmation: bool,
+    pub(crate) stop_all_confirmation_confirm: bool,
     pub(crate) panel: Option<MockPanel>,
     pub(crate) input_history: Vec<String>,
     pub(crate) history_index: Option<usize>,
@@ -85,6 +90,9 @@ pub(crate) struct App {
     pub(crate) audit_scroll: usize,
     pub(crate) workspace_listing: Option<WorkspaceListing>,
     pub(crate) workspace_file: Option<WorkspaceFile>,
+    pub(crate) workspace_search: Option<WorkspaceSearch>,
+    pub(crate) workspace_search_cursor: usize,
+    pub(crate) workspace_glob: Option<WorkspaceGlob>,
     pub(crate) workspace_patch: Option<WorkspacePatch>,
     pub(crate) pending_patch: Option<PendingPatch>,
     pub(crate) workspace_file_scroll: usize,
@@ -105,21 +113,42 @@ pub(crate) struct AuditFinding {
     pub(crate) detail: String,
 }
 
-pub(crate) fn command_palette_commands() -> &'static [(&'static str, &'static str)] {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CommandPaletteCommand {
+    pub(crate) label: &'static str,
+    pub(crate) key: &'static str,
+    pub(crate) command: &'static str,
+    pub(crate) description: &'static str,
+}
+
+/// The four designed command-palette entries. Each entry maps onto an
+/// existing client command; the palette never invents a second runtime path.
+pub(crate) fn command_palette_commands() -> &'static [CommandPaletteCommand] {
     &[
-        ("/provider", "refresh and inspect providers"),
-        ("/models", "choose a model"),
-        ("/sessions", "list and resume sessions"),
-        ("/mcp", "refresh MCP registry"),
-        ("/tools", "inspect the last tool projection"),
-        ("/processes", "inspect process activity"),
-        ("/activity", "show runtime event activity"),
-        ("/evidence", "show evidence references"),
-        ("/receipts", "show ToolReceipts"),
-        ("/changes", "show workspace changes"),
-        ("/memory", "recall recent session memory"),
-        ("/doctor", "run diagnostics"),
-        ("/help", "show keyboard and command help"),
+        CommandPaletteCommand {
+            label: "New session",
+            key: "Ctrl+N",
+            command: "/new",
+            description: "start a new session",
+        },
+        CommandPaletteCommand {
+            label: "Switch provider",
+            key: "Ctrl+P",
+            command: "/provider",
+            description: "switch the active provider",
+        },
+        CommandPaletteCommand {
+            label: "Session",
+            key: "Ctrl+S",
+            command: "/sessions",
+            description: "list and resume sessions",
+        },
+        CommandPaletteCommand {
+            label: "MCP",
+            key: "/mcp",
+            command: "/mcp",
+            description: "refresh and inspect MCP integrations",
+        },
     ]
 }
 
@@ -159,6 +188,11 @@ impl Default for App {
             show_shortcuts: false,
             show_command_palette: false,
             command_palette_index: 0,
+            command_palette_query: String::new(),
+            log_search_active: false,
+            log_search_query: String::new(),
+            show_stop_all_confirmation: false,
+            stop_all_confirmation_confirm: false,
             panel: None,
             input_history: Vec::new(),
             history_index: None,
@@ -195,6 +229,9 @@ impl Default for App {
             audit_scroll: 0,
             workspace_listing: None,
             workspace_file: None,
+            workspace_search: None,
+            workspace_search_cursor: 0,
+            workspace_glob: None,
             workspace_patch: None,
             pending_patch: None,
             workspace_file_scroll: 0,
@@ -251,16 +288,6 @@ impl App {
             self.show_shortcuts,
             self.show_command_palette
         ));
-        if matches!(key.code, KeyCode::Char('c')) && key.modifiers.contains(Modifiers::CONTROL) {
-            if matches!(self.phase, Phase::Running) {
-                input_trace("action=abort_running_task");
-                self.apply_wrapper_result(wrapper.submit(UserRequest::Abort, Instant::now()));
-            } else {
-                input_trace("action=quit_ctrl_c_idle");
-                self.should_quit = true;
-            }
-            return;
-        }
         if self.phase == Phase::Landing {
             match key.code {
                 KeyCode::Enter => {
@@ -276,26 +303,50 @@ impl App {
             }
             return;
         }
-        if (key.code == KeyCode::Char('p') || key.code == KeyCode::Char('k'))
-            && key.modifiers.contains(Modifiers::CONTROL)
-            && self.input.is_empty()
-        {
-            self.show_command_palette = !self.show_command_palette;
-            self.show_shortcuts = false;
-            self.panel = None;
-            input_trace(format!(
-                "action=toggle_command_palette visible={}",
-                self.show_command_palette
-            ));
+        if self.show_stop_all_confirmation {
+            match key.code {
+                KeyCode::Escape | KeyCode::Char('n') => {
+                    self.show_stop_all_confirmation = false;
+                    self.stop_all_confirmation_confirm = false;
+                    input_trace("action=stop_all_cancel");
+                }
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab => {
+                    self.stop_all_confirmation_confirm = !self.stop_all_confirmation_confirm;
+                    input_trace(format!(
+                        "action=stop_all_toggle confirm={}",
+                        self.stop_all_confirmation_confirm
+                    ));
+                }
+                KeyCode::Char('y') => {
+                    input_trace("action=stop_all_confirm_key");
+                    self.confirm_stop_all(wrapper);
+                }
+                KeyCode::Enter => {
+                    if self.stop_all_confirmation_confirm {
+                        input_trace("action=stop_all_confirm");
+                        self.confirm_stop_all(wrapper);
+                    } else {
+                        self.show_stop_all_confirmation = false;
+                        input_trace("action=stop_all_cancel");
+                    }
+                }
+                KeyCode::Char('c') if key.modifiers.contains(Modifiers::CONTROL) => {
+                    self.show_stop_all_confirmation = false;
+                    self.stop_all_confirmation_confirm = false;
+                    input_trace("action=stop_all_cancel");
+                }
+                _ => input_trace("action=stop_all_ignored_key"),
+            }
             return;
         }
-        if key.code == KeyCode::Char('n')
-            && key.modifiers.contains(Modifiers::CONTROL)
-            && self.input.is_empty()
-            && !matches!(self.phase, Phase::Running)
-        {
-            input_trace("action=new_session_ctrl_n");
-            self.apply_wrapper_result(wrapper.submit(UserRequest::StartSession, Instant::now()));
+        if matches!(key.code, KeyCode::Char('c')) && key.modifiers.contains(Modifiers::CONTROL) {
+            if matches!(self.phase, Phase::Running) {
+                input_trace("action=abort_running_task");
+                self.apply_wrapper_result(wrapper.submit(UserRequest::Abort, Instant::now()));
+            } else {
+                input_trace("action=quit_ctrl_c_idle");
+                self.should_quit = true;
+            }
             return;
         }
         if self.show_command_palette {
@@ -316,9 +367,79 @@ impl App {
                     input_trace("action=command_palette_execute");
                     self.execute_command_palette(wrapper);
                 }
+                KeyCode::Backspace => {
+                    self.command_palette_query.pop();
+                    self.command_palette_index = 0;
+                    input_trace("action=command_palette_backspace");
+                }
+                KeyCode::Char('k') if key.modifiers.contains(Modifiers::CONTROL) => {
+                    self.show_command_palette = false;
+                    input_trace("action=close_command_palette");
+                }
+                KeyCode::Char(character) if !key.modifiers.contains(Modifiers::CONTROL) => {
+                    self.command_palette_query.push(character);
+                    self.command_palette_index = 0;
+                    input_trace(format!(
+                        "action=command_palette_query len={}",
+                        self.command_palette_query.len()
+                    ));
+                }
                 _ => input_trace("action=command_palette_ignored_key"),
             }
             return;
+        }
+        if self.log_search_active {
+            match key.code {
+                KeyCode::Escape | KeyCode::Enter => {
+                    self.log_search_active = false;
+                    input_trace("action=close_log_search");
+                }
+                KeyCode::Backspace => {
+                    self.log_search_query.pop();
+                    input_trace("action=log_search_backspace");
+                }
+                KeyCode::Char(character) if !key.modifiers.contains(Modifiers::CONTROL) => {
+                    self.log_search_query.push(character);
+                    input_trace(format!("action=log_search_query len={}", self.log_search_query.len()));
+                }
+                _ => input_trace("action=log_search_ignored_key"),
+            }
+            return;
+        }
+        if key.modifiers.contains(Modifiers::CONTROL) && self.input.is_empty() {
+            match key.code {
+                KeyCode::Char('k') => {
+                    self.show_command_palette = true;
+                    self.command_palette_query.clear();
+                    self.command_palette_index = 0;
+                    self.log_search_active = false;
+                    self.show_shortcuts = false;
+                    self.panel = None;
+                    input_trace("action=open_command_palette");
+                    return;
+                }
+                KeyCode::Char('f') => {
+                    self.log_search_active = true;
+                    self.log_search_query.clear();
+                    self.show_shortcuts = false;
+                    self.show_command_palette = false;
+                    self.panel = None;
+                    input_trace("action=open_log_search");
+                    return;
+                }
+                KeyCode::Char('p') | KeyCode::Char('r') => {
+                    return self.handle_command("/provider", wrapper)
+                }
+                KeyCode::Char('s') => return self.handle_command("/sessions", wrapper),
+                KeyCode::Char('n') if !matches!(self.phase, Phase::Running) => {
+                    input_trace("action=new_session_ctrl_n");
+                    self.apply_wrapper_result(
+                        wrapper.submit(UserRequest::StartSession, Instant::now()),
+                    );
+                    return;
+                }
+                _ => {}
+            }
         }
         match key.code {
             KeyCode::Char('q') if self.input.is_empty() => {
@@ -348,6 +469,41 @@ impl App {
             {
                 if !matches!(self.phase, Phase::Running { .. }) {
                     self.input.push('\n');
+                }
+            }
+            KeyCode::Enter
+                if self.input.is_empty()
+                    && self.panel.is_none()
+                    && self.workspace_search.is_some()
+                    && matches!(self.phase, Phase::Welcome) =>
+            {
+                input_trace("action=search_jump");
+                let result = self.workspace_search.clone().expect("search projection");
+                if let Some(item) = result.results.get(
+                    self.workspace_search_cursor
+                        .min(result.results.len().saturating_sub(1)),
+                ) {
+                    let raw_path = item
+                        .get("path")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if !raw_path.is_empty() {
+                        // The wall returns absolute paths; workspace.read only
+                        // accepts workspace-relative paths.
+                        let relative = std::env::var("LBE_TARGET_WORKSPACE")
+                            .ok()
+                            .and_then(|root| {
+                                std::path::Path::new(&raw_path)
+                                    .strip_prefix(root)
+                                    .ok()
+                                    .map(|path| path.to_string_lossy().to_string())
+                            })
+                            .unwrap_or(raw_path);
+                        self.apply_wrapper_result(
+                            wrapper.submit(UserRequest::InspectWorkspace { path: relative }, now),
+                        );
+                    }
                 }
             }
             KeyCode::Enter => {
@@ -393,6 +549,25 @@ impl App {
             KeyCode::Up
                 if self.input.is_empty()
                     && self.panel.is_none()
+                    && self.workspace_search.is_some() =>
+            {
+                self.workspace_search_cursor = self.workspace_search_cursor.saturating_sub(1)
+            }
+            KeyCode::Down
+                if self.input.is_empty()
+                    && self.panel.is_none()
+                    && self.workspace_search.is_some() =>
+            {
+                if let Some(search) = &self.workspace_search {
+                    if !search.results.is_empty() {
+                        self.workspace_search_cursor =
+                            (self.workspace_search_cursor + 1).min(search.results.len() - 1);
+                    }
+                }
+            }
+            KeyCode::Up
+                if self.input.is_empty()
+                    && self.panel.is_none()
                     && self.workspace_file.is_none()
                     && self.workspace_listing.is_some() =>
             {
@@ -433,11 +608,25 @@ impl App {
             KeyCode::Up => self.recall_history(true),
             KeyCode::Down => self.recall_history(false),
             KeyCode::Backspace => {
-                self.input.pop();
+                if !matches!(
+                    self.phase,
+                    Phase::Running
+                        | Phase::AwaitingApproval { .. }
+                        | Phase::PatchReview { .. }
+                ) {
+                    self.input.pop();
+                }
                 input_trace(format!("action=backspace input_len={}", self.input.len()));
             }
             KeyCode::Char(character) if !key.modifiers.contains(Modifiers::CONTROL) => {
-                if !matches!(self.phase, Phase::Running { .. }) {
+                // Approval and patch review own Enter/Esc; hidden input typed
+                // during those modal phases must not leak into the next turn.
+                if !matches!(
+                    self.phase,
+                    Phase::Running
+                        | Phase::AwaitingApproval { .. }
+                        | Phase::PatchReview { .. }
+                ) {
                     self.input.push(character);
                     input_trace(format!(
                         "action=insert_char char={character:?} input_len={}",
@@ -555,11 +744,9 @@ impl App {
         }
     }
     pub(crate) fn dismiss_or_reject(&mut self, wrapper: &mut (impl LbeWrapper + ?Sized)) {
-        if self.panel.is_some() || self.show_shortcuts {
-            self.panel = None;
-            self.show_shortcuts = false;
-            return;
-        }
+        // Approval and patch review are modal: the composer and footer both
+        // promise "Esc reject" / "Esc cancels", so Esc must resolve the
+        // phase even if a workspace file/listing view is still open behind it.
         if matches!(self.phase, Phase::PatchReview { .. }) {
             self.pending_patch = None;
             self.phase = Phase::Welcome;
@@ -575,6 +762,23 @@ impl App {
                 },
                 Instant::now(),
             ));
+            return;
+        }
+        if self.workspace_search.is_some()
+            || self.workspace_glob.is_some()
+            || self.workspace_file.is_some()
+            || self.workspace_listing.is_some()
+        {
+            self.workspace_search = None;
+            self.workspace_glob = None;
+            self.workspace_file = None;
+            self.workspace_listing = None;
+            return;
+        }
+        if self.panel.is_some() || self.show_shortcuts {
+            self.panel = None;
+            self.show_shortcuts = false;
+            return;
         }
     }
 
@@ -604,16 +808,20 @@ impl App {
         let argument = parts.next().unwrap_or("").trim();
         self.show_shortcuts = false;
         self.show_command_palette = false;
+        self.log_search_active = false;
         self.panel = match command_name.as_str() {
-            "/help" => {
+            "/context" => Some(MockPanel::Context),
+            "/settings" | "/help" => {
                 self.show_shortcuts = true;
                 None
             }
             "/account" => Some(MockPanel::Account),
             "/provider" => {
-                self.apply_wrapper_result(
-                    wrapper.submit(UserRequest::RefreshProviderCatalog, Instant::now()),
-                );
+                if self.snapshot.connection != RuntimeConnection::Disconnected {
+                    self.apply_wrapper_result(
+                        wrapper.submit(UserRequest::RefreshProviderCatalog, Instant::now()),
+                    );
+                }
                 Some(MockPanel::Provider)
             }
             "/provider-config" => {
@@ -707,9 +915,11 @@ impl App {
             "/history" => Some(MockPanel::History),
             "/session" => Some(MockPanel::Session),
             "/sessions" => {
-                self.apply_wrapper_result(
-                    wrapper.submit(UserRequest::ListSessions, Instant::now()),
-                );
+                if self.snapshot.connection != RuntimeConnection::Disconnected {
+                    self.apply_wrapper_result(
+                        wrapper.submit(UserRequest::ListSessions, Instant::now()),
+                    );
+                }
                 Some(MockPanel::Session)
             }
             "/resume" => {
@@ -921,7 +1131,7 @@ impl App {
             }
             "/undo" => Some(MockPanel::Undo),
             "/checkpoints" => Some(MockPanel::Undo),
-            "/diff" | "/changes" => Some(MockPanel::Changes),
+            "/git" | "/diff" | "/changes" => Some(MockPanel::Changes),
             "/mode" => {
                 self.transcript
                     .push(format!("SYSTEM  active mode: {}", self.agent_mode.label()));
@@ -968,6 +1178,11 @@ impl App {
                 self.apply_wrapper_result(
                     wrapper.submit(UserRequest::StartSession, Instant::now()),
                 );
+                None
+            }
+            "/stop" | "/stop-all" => {
+                self.show_stop_all_confirmation = true;
+                self.stop_all_confirmation_confirm = false;
                 None
             }
             "/quit" => {
@@ -1155,6 +1370,11 @@ impl App {
                 receipt_id,
             } => {
                 self.record_audit_file(path.clone());
+                // A fresh authoritative read supersedes older projections so a
+                // stale search, glob or patch view cannot mask the new file.
+                self.workspace_search = None;
+                self.workspace_glob = None;
+                self.workspace_patch = None;
                 self.workspace_file = Some(WorkspaceFile {
                     path: path.clone(),
                     content,
@@ -1193,6 +1413,58 @@ impl App {
                     evidence_ref.as_deref().unwrap_or("none"),
                     receipt_id.as_deref().unwrap_or("none")
                 ));
+            }
+            LbeEvent::WorkspaceSearchReady { result } => {
+                let summary = format!(
+                    "SEARCH  '{}' · {} current · {} indexed · receipt {}",
+                    result.query,
+                    result.current_result_count,
+                    result.indexed_result_count,
+                    result.receipt_id.as_deref().unwrap_or("none")
+                );
+                self.workspace_file = None;
+                self.workspace_glob = None;
+                self.workspace_patch = None;
+                self.workspace_search_cursor = 0;
+                self.workspace_search = Some(result.clone());
+                self.transcript.push(summary);
+                for item in &result.results {
+                    let path = item
+                        .get("path")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown");
+                    let line = item
+                        .get("line_start")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    self.transcript
+                        .push(format!("  {path}:{line} · Enter jumps to this file"));
+                }
+                if let Some(reference) = result.evidence_ref.clone() {
+                    self.record_evidence(EvidenceProjection {
+                        reference,
+                        source: "workspace.search".to_owned(),
+                        session_id: self.snapshot.session_id.clone(),
+                        execution_id: self.active_execution_id.clone(),
+                        tool_id: Some("workspace.search".to_owned()),
+                        summary: format!("search '{}' projected", result.query),
+                    });
+                }
+            }
+            LbeEvent::WorkspaceGlobReady { result } => {
+                self.workspace_file = None;
+                self.workspace_search = None;
+                self.workspace_patch = None;
+                self.transcript.push(format!(
+                    "GLOB  '{}' · {} match(es) · receipt {}",
+                    result.pattern,
+                    result.matches.len(),
+                    result.receipt_id.as_deref().unwrap_or("none")
+                ));
+                for item in &result.matches {
+                    self.transcript.push(format!("  {}", item.path));
+                }
+                self.workspace_glob = Some(result);
             }
             LbeEvent::WorkspacePatchReady { patch } => {
                 // Terminal success: the retained payload has executed.
@@ -1697,6 +1969,9 @@ impl App {
                     return;
                 }
                 self.snapshot.turn_id = Some(turn_id.clone());
+                self.snapshot.session_state = SessionStatus::Failed;
+                self.phase = Phase::Failed;
+                self.active_execution_id = None;
                 self.record_audit_finding("Runtime", message.clone());
                 self.transcript.push(format!(
                     "LBE MODEL ERROR  {message} · turn {turn_id} · {event_id}"
@@ -1878,6 +2153,13 @@ impl App {
                 tool_call_id,
                 message,
             } if self.owns_execution(&execution_id) => {
+                // A failed tool must not leave an earlier file/search/patch view
+                // masking the error message in the main viewport.
+                self.workspace_file = None;
+                self.workspace_search = None;
+                self.workspace_glob = None;
+                self.workspace_patch = None;
+                self.transcript_scroll = None;
                 self.record_audit_tool(format!("FAILED · {tool_call_id} · {message}"));
                 self.record_audit_finding("Tool", message.clone());
                 self.last_tool_state = Some("FAILED".to_owned());
@@ -2272,7 +2554,7 @@ impl App {
     }
 
     fn move_command_palette(&mut self, delta: i32) {
-        let len = command_palette_commands().len();
+        let len = self.filtered_command_palette().len();
         if len == 0 {
             self.command_palette_index = 0;
             return;
@@ -2288,8 +2570,46 @@ impl App {
     }
 
     fn execute_command_palette(&mut self, wrapper: &mut (impl LbeWrapper + ?Sized)) {
-        if let Some((command, _)) = command_palette_commands().get(self.command_palette_index) {
+        let command = self
+            .filtered_command_palette()
+            .get(self.command_palette_index)
+            .map(|entry| entry.command);
+        if let Some(command) = command {
             self.handle_command(command, wrapper);
+        }
+    }
+
+    pub(crate) fn filtered_command_palette(&self) -> Vec<&'static CommandPaletteCommand> {
+        let query = self.command_palette_query.trim().to_ascii_lowercase();
+        command_palette_commands()
+            .iter()
+            .filter(|entry| {
+                query.is_empty()
+                    || entry.label.to_ascii_lowercase().contains(&query)
+                    || entry.key.to_ascii_lowercase().contains(&query)
+                    || entry.command.to_ascii_lowercase().contains(&query)
+                    || entry.description.to_ascii_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    pub(crate) fn confirm_stop_all(&mut self, wrapper: &mut (impl LbeWrapper + ?Sized)) {
+        self.show_stop_all_confirmation = false;
+        self.stop_all_confirmation_confirm = false;
+        let has_active_execution = matches!(
+            self.phase,
+            Phase::Running | Phase::AwaitingApproval { .. }
+        ) || self
+            .snapshot
+            .execution_status
+            .is_some_and(|status| !status.is_terminal());
+        if has_active_execution {
+            self.transcript
+                .push("STOP  requesting stop of all active operations".to_owned());
+            self.apply_wrapper_result(wrapper.submit(UserRequest::Abort, Instant::now()));
+        } else {
+            self.transcript
+                .push("SYSTEM  no active operations to stop.".to_owned());
         }
     }
 

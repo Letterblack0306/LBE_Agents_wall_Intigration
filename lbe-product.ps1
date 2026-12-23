@@ -87,7 +87,8 @@ function Get-Manifest([hashtable]$Wall, [hashtable]$Tui) {
 }
 
 function Write-Json([object]$Value, [string]$Path) {
-    $Value | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $Path -Encoding UTF8
+    $json = $Value | ConvertTo-Json -Depth 12
+    [IO.File]::WriteAllText($Path, $json + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 function Invoke-Check {
@@ -265,7 +266,23 @@ function Invoke-Install {
         note = 'Windows Terminal profile template; the host terminal remains user-configurable.'
     }
     if (-not (Test-Path -LiteralPath $registryPath)) {
-        $registry = [ordered]@{ schema_version = 1; integrations = @() }
+        $birdeyeRecord = [ordered]@{
+            integration_id = 'birdeye-workspace-search'
+            adapter_id = 'mcp.birdeye.workspace-search'
+            kind = 'mcp'
+            tool_id = 'mcp.birdeye.birdeye_search'
+            description = 'Search BirdEye workspace index'
+            enabled = $true
+            credential_ref = $null
+            required_arguments = @()
+            optional_arguments = @()
+            access_class = 'read'
+            network_behavior = 'none'
+            risk_class = 'low'
+            timeout_seconds = 30.0
+            retry_policy = 'none'
+        }
+        $registry = [ordered]@{ schema_version = 1; integrations = @($birdeyeRecord) }
         Write-Json $registry $registryPath
     }
     Write-Json $mcp (Join-Path $config 'mcp.json')
@@ -284,6 +301,7 @@ $env:LBE_WALL_DATABASE = [string]$runtime.database
 $env:LBE_CAPABILITY_REGISTRY = [string]$runtime.capability_registry
 if ($mcp.python) { $env:LBE_BIRDEYE_MCP_PYTHON = [string]$mcp.python }
 if ($mcp.server) { $env:LBE_BIRDEYE_MCP_SERVER = [string]$mcp.server }
+if (!$env:LBE_SESSION_ID) { Remove-Item Env:LBE_SESSION_ID -ErrorAction SilentlyContinue }
 $client = Join-Path $root 'client\lbe.exe'
 if (-not (Test-Path -LiteralPath $client -PathType Leaf)) { throw "Installed client not found: $client" }
 & $client @Arguments

@@ -53,6 +53,12 @@ pub(crate) enum LbeEvent {
     WorkspacePatchReady {
         patch: crate::types::WorkspacePatch,
     },
+    WorkspaceSearchReady {
+        result: crate::types::WorkspaceSearch,
+    },
+    WorkspaceGlobReady {
+        result: crate::types::WorkspaceGlob,
+    },
     McpRegistryUpdated {
         schema_version: u64,
         integrations: Vec<crate::types::McpIntegration>,

@@ -32,7 +32,8 @@ Do not promote a lower source over a higher one.
 ```text
 PRODUCT                         = LBE
 RUNTIME / GOVERNANCE AUTHORITY  = LBE Persistent Agent Wall
-CANONICAL VISIBLE PRODUCT UI     = LBE-owned Rust/Ratatui
+CANONICAL VISIBLE PRODUCT UI     = LBE-owned Python terminal client (`lbe` -> terminal_ui/terminal_ide)
+THIS PACKAGE'S RUST CLIENT       = standalone design/verification client (not canonical/installed)
 HTML / REACT                     = visual/interaction contract + reference
 CLINE                            = headless reasoning/provider/model/continuation mechanics only
 ```
@@ -45,6 +46,11 @@ The governing invariant is:
 
 Cline or Rust must never become a second owner for session identity,
 authorization, execution, receipt/evidence truth, persistence, or completion.
+
+This nested `Build/client` package is not the canonical/installed product surface;
+the earlier local 2026-09-18 claim is superseded by the 2026-10-10 product-owner
+decision in the canonical workspace. See `docs/TERMINAL_CLIENT_BOUNDARY.md` there.
+Changes in this package remain isolated unless deliberately ported.
 
 ## Linked authoritative runtime workspace
 
@@ -181,7 +187,7 @@ C:\Agents-Memory-Tool-v6-integration
 Important client paths:
 
 ```text
-src/                 canonical Rust/Ratatui LBE product client
+src/                 standalone Rust/Ratatui design-verification client
 lbe-cli.ps1          current LBE composition launcher; must remain LBE-authoritative
 run-cline-lbe.ps1    historical/reference Cline UI launcher, not the canonical visible product
 Docs/                integration/reference documentation
@@ -218,7 +224,7 @@ Do not skip directly from source/build success to READY or COMPLETE.
 7. Prefer the smallest architecture-consistent patch.
 8. Validate the exact changed path before reporting completion.
 
-## Rust canonical-client source validation commands
+## Rust design-client source validation commands
 
 ```powershell
 cargo check

@@ -337,6 +337,24 @@ fn run_headless(options: CliOptions) -> io::Result<i32> {
                 wrapper.shutdown();
                 return Ok(2);
             }
+            if submitted && matches!(app.phase, Phase::Failed) {
+                eprintln!("lbe headless: governed turn failed");
+                emit_headless_result(&app, "failed")?;
+                wrapper.shutdown();
+                return Ok(1);
+            }
+            if submitted && matches!(app.phase, Phase::TimedOut) {
+                eprintln!("lbe headless: governed turn timed out");
+                emit_headless_result(&app, "timed_out")?;
+                wrapper.shutdown();
+                return Ok(1);
+            }
+            if submitted && matches!(app.phase, Phase::Rejected) {
+                eprintln!("lbe headless: governed turn rejected");
+                emit_headless_result(&app, "rejected")?;
+                wrapper.shutdown();
+                return Ok(1);
+            }
             continue;
         }
         std::thread::sleep(Duration::from_millis(5));

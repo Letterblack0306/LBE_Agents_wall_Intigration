@@ -8,15 +8,40 @@ use crate::{
     wrapper::{
         executed_receipt_id, governed_response_status, parse_provider_check_payload,
         parse_provider_list_payload, parse_workspace_payload, validate_provenance,
-        validate_validation, workspace_glob_matches, workspace_list_entries,
-        workspace_patch_result, workspace_read_content, workspace_search_results, LbeWrapper,
-        MockLbeWrapper, RealLbeWrapper,
+        validate_validation, workspace_glob_matches, workspace_glob_projection,
+        workspace_list_entries, workspace_patch_result, workspace_read_content,
+        workspace_search_results, LbeWrapper, MockLbeWrapper, ProviderCatalogRefresh,
+        RealLbeWrapper,
     },
 };
 
 use ratatui::termina::event::{KeyCode, KeyEvent, Modifiers};
 use ratatui::{backend::TestBackend, Terminal};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+/// Report environment-gated live tests explicitly instead of silently passing
+/// when the wall fixture environment is absent.
+fn fixture_env_gate(test: &str, required: &[&str], absent: &[&str]) -> bool {
+    let missing = required
+        .iter()
+        .copied()
+        .filter(|name| std::env::var_os(name).is_none())
+        .collect::<Vec<_>>();
+    let unexpected = absent
+        .iter()
+        .copied()
+        .filter(|name| std::env::var_os(name).is_some())
+        .collect::<Vec<_>>();
+    if missing.is_empty() && unexpected.is_empty() {
+        return true;
+    }
+    panic!(
+        "Live LBE fixture not satisfied for {test}: missing=[{}] unexpected=[{}]",
+        missing.join(","),
+        unexpected.join(",")
+    );
+}
 
 struct RecordingWrapper {
     requests: Vec<UserRequest>,
@@ -1137,7 +1162,9 @@ fn sessions_command_projects_runtime_owned_session_summaries() {
         Some("sess_mock_0002")
     );
     let session_text = mock_panel_text(MockPanel::Session, &app.snapshot).to_string();
-    assert!(session_text.contains("Known sessions 2"));
+    assert!(session_text.contains("Sessions"));
+    assert!(session_text.contains("Search sessions"));
+    assert!(session_text.contains("New session"));
     assert!(session_text.contains("sess_mock_0002"));
 }
 
@@ -1475,12 +1502,12 @@ fn real_wrapper_rejects_provider_removal_while_disconnected() {
 }
 
 #[test]
-fn real_wrapper_rejects_start_session_while_disconnected() {
+fn real_wrapper_requires_runtime_configuration_before_start_session() {
     let mut wrapper = RealLbeWrapper::new();
     let error = wrapper
         .submit(UserRequest::StartSession, Instant::now())
-        .expect_err("real session creation must remain runtime-owned");
-    assert!(error.message.contains("requires a connected LBE runtime"));
+        .expect_err("real session creation must require configured LBE runtime paths");
+    assert!(error.message.contains("LBE_WALL_ROOT is not configured"));
 }
 
 #[test]
@@ -2366,6 +2393,7 @@ fn real_wrapper_rejects_foreign_approval_resolution() {
         .contains("no Agent Wall authorization is pending"));
 }
 
+#[ignore = "requires a configured live LBE wall fixture; run explicitly"]
 #[test]
 fn real_wrapper_projects_agent_wall_authorization_denial_for_read_only_session() {
     let required = [
@@ -2375,7 +2403,11 @@ fn real_wrapper_projects_agent_wall_authorization_denial_for_read_only_session()
         "LBE_SESSION_ID",
         "LBE_GUARD_INSPECTOR_CONFIG_PATH",
     ];
-    if required.iter().any(|name| std::env::var_os(name).is_none()) {
+    if !fixture_env_gate(
+        "real_wrapper_projects_agent_wall_authorization_denial_for_read_only_session",
+        &required,
+        &[],
+    ) {
         return;
     }
 
@@ -2927,7 +2959,9 @@ fn session_lineage_and_checkpoint_project_into_their_panels() {
         app.reduce_lbe_event(event);
     }
     let session_text = mock_panel_text(MockPanel::Session, &app.snapshot).to_string();
-    assert!(session_text.contains("Root sess_mock_7f31 · parent none · origin user"));
+    assert!(session_text.contains("Sessions"));
+    assert!(session_text.contains("Current workspace"));
+    assert!(session_text.contains("New session"));
 
     let undo_text = mock_panel_text(MockPanel::Undo, &app.snapshot).to_string();
     assert!(undo_text.contains("chk_mock_before_exec"));
@@ -2943,10 +2977,10 @@ fn session_panel_displays_authoritative_real_session_identity_when_connected() {
 
     let session_text = mock_panel_text(MockPanel::Session, &snapshot).to_string();
 
-    assert!(session_text.contains("CONNECTED · authoritative Agent Wall projection"));
-    assert!(session_text.contains("Session sess_real_123"));
-    assert!(session_text.contains("Workspace workspace_real_456"));
-    assert!(session_text.contains("Session identity is projected from the connected LBE runtime."));
+    assert!(session_text.contains("Sessions"));
+    assert!(session_text.contains("Search sessions"));
+    assert!(session_text.contains("Current workspace"));
+    assert!(session_text.contains("New session"));
     assert!(!session_text.contains("MOCK / NOT CONNECTED"));
 }
 
@@ -2964,7 +2998,13 @@ fn provider_panel_projects_authoritative_provider_catalog_when_connected() {
     });
 
     let text = mock_panel_text_for_app(MockPanel::Provider, &app).to_string();
-    assert!(text.contains("CONNECTED · authoritative LBE provider projection"));
+    assert!(text.contains("Provider and model"));
+    assert!(text.contains("Connection status"));
+    assert!(text.contains("Connected"));
+    assert!(text.contains("Provider"));
+    assert!(text.contains("Model"));
+    assert!(text.contains("Refresh catalog"));
+    assert!(text.contains("Ctrl+R"));
     assert!(text.contains("OpenAI-compatible  READY · READY · LOCAL"));
     assert!(!text.contains("MOCK / NOT CONNECTED"));
     assert!(!text.contains("UI CONTRACT PREVIEW"));
@@ -3189,7 +3229,7 @@ fn welcome_frame_prioritizes_home_controls_at_80_by_24() {
     assert!(rendered.contains("Type a prompt or open the command palette"));
     assert!(rendered.contains("Submit"));
     assert!(rendered.contains("Git:"));
-    assert!(rendered.contains("Boundary: ACTIVE"));
+    assert!(rendered.contains("Boundary: UNVERIFIED"));
     assert!(rendered.contains("Runtime:"));
     assert!(rendered.contains("Provider"));
     assert!(rendered.contains("Model"));
@@ -3326,9 +3366,33 @@ fn transcript_renders_user_and_agent_lines_in_the_designed_form() {
 }
 
 #[test]
+fn transcript_preserves_multiline_agent_text_without_concatenating_lines() {
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+    let mut app = App::default();
+    app.transcript.push(
+        "lbe agent  PROVEN, receipt-1: alpha\nbeta\ngamma ? event-1".to_owned(),
+    );
+    terminal
+        .draw(|frame| draw(frame, &app))
+        .expect("multiline transcript frame should render");
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains(".... PROVEN, receipt-1: alpha"), "rendered: {rendered}");
+    assert!(rendered.contains("│ beta"), "rendered: {rendered}");
+    assert!(rendered.contains("│ gamma ? event-1"), "rendered: {rendered}");
+    assert!(!rendered.contains("alphabetagamma"), "rendered: {rendered}");
+}
+
+#[test]
 fn populated_panels_render_without_overflow_at_the_compact_terminal_size() {
     let panels = [
-        (MockPanel::Provider, "Providers"),
+        (MockPanel::Provider, "Provider and model"),
         (MockPanel::Model, "Models"),
         (MockPanel::Doctor, "Doctor"),
         (MockPanel::Session, "Sessions"),
@@ -3407,6 +3471,8 @@ fn workspace_listing_supports_keyboard_cursor_and_real_open_requests() {
 
     app.handle_key(KeyCode::Down.into(), &mut wrapper, now);
     assert_eq!(app.workspace_cursor, 1);
+    let listing = app.workspace_listing.as_ref().unwrap();
+    assert!(workspace_listing_text(listing, 1, 8).to_string().contains(">· README.md"));
     app.handle_key(KeyCode::Enter.into(), &mut wrapper, now);
 
     assert_eq!(
@@ -3469,14 +3535,14 @@ fn command_palette_runs_existing_lbe_commands() {
     let now = Instant::now();
 
     app.handle_key(
-        KeyEvent::new(KeyCode::Char('p'), Modifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('k'), Modifiers::CONTROL),
         &mut wrapper,
         now,
     );
     assert!(app.show_command_palette);
     app.handle_key(KeyCode::Down.into(), &mut wrapper, now);
     app.handle_key(KeyCode::Enter.into(), &mut wrapper, now);
-    assert_eq!(app.panel, Some(MockPanel::Model));
+    assert_eq!(app.panel, Some(MockPanel::Provider));
     assert_eq!(wrapper.requests, vec![UserRequest::RefreshProviderCatalog]);
 }
 
@@ -3501,6 +3567,116 @@ fn ctrl_k_opens_the_palette_and_ctrl_n_starts_a_new_session() {
         now,
     );
     assert_eq!(wrapper.requests, vec![UserRequest::StartSession]);
+}
+
+#[test]
+fn command_palette_filters_by_query_and_executes_matching_entry() {
+    let mut app = App::default();
+    let mut wrapper = RecordingWrapper::new();
+    let now = Instant::now();
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('k'), Modifiers::CONTROL),
+        &mut wrapper,
+        now,
+    );
+    for character in "mcp".chars() {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(character), Modifiers::NONE),
+            &mut wrapper,
+            now,
+        );
+    }
+    assert_eq!(app.command_palette_query, "mcp");
+    let filtered = app.filtered_command_palette();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].label, "MCP");
+    app.handle_key(KeyCode::Enter.into(), &mut wrapper, now);
+    assert!(!app.show_command_palette);
+    assert_eq!(app.panel, Some(MockPanel::Mcp));
+    assert_eq!(wrapper.requests, vec![UserRequest::RefreshMcpRegistry]);
+}
+
+#[test]
+fn stop_all_confirmation_defaults_safe_and_aborts_only_active_work() {
+    let mut app = App::default();
+    let mut wrapper = RecordingWrapper::new();
+    let now = Instant::now();
+
+    app.handle_command("/stop", &mut wrapper);
+    assert!(app.show_stop_all_confirmation);
+    assert!(!app.stop_all_confirmation_confirm);
+    app.handle_key(KeyCode::Enter.into(), &mut wrapper, now);
+    assert!(!app.show_stop_all_confirmation);
+    assert!(wrapper.requests.is_empty());
+
+    app.handle_command("/stop", &mut wrapper);
+    app.handle_key(KeyCode::Right.into(), &mut wrapper, now);
+    app.handle_key(KeyCode::Enter.into(), &mut wrapper, now);
+    assert!(!app.show_stop_all_confirmation);
+    assert!(wrapper.requests.is_empty());
+    assert!(app
+        .transcript
+        .iter()
+        .any(|line| line.contains("no active operations to stop")));
+
+    app.phase = Phase::Running;
+    app.handle_command("/stop", &mut wrapper);
+    app.handle_key(KeyCode::Right.into(), &mut wrapper, now);
+    assert!(app.stop_all_confirmation_confirm);
+    app.handle_key(KeyCode::Enter.into(), &mut wrapper, now);
+    assert!(!app.show_stop_all_confirmation);
+    assert_eq!(wrapper.requests, vec![UserRequest::Abort]);
+}
+
+#[test]
+fn stop_all_confirmation_overlay_renders_design_title_and_actions() {
+    let backend = TestBackend::new(120, 36);
+    let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+    let mut app = App::default();
+    app.show_stop_all_confirmation = true;
+    terminal
+        .draw(|frame| draw(frame, &app))
+        .expect("stop-all overlay should render");
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains("Stop all active operations?"));
+    assert!(rendered.contains("Cancel"));
+    assert!(rendered.contains("Confirm stop"));
+}
+
+#[test]
+fn ctrl_f_filters_the_conversation_log() {
+    let mut app = App::default();
+    let mut wrapper = RecordingWrapper::new();
+    let now = Instant::now();
+    app.transcript.push("alpha line".to_owned());
+    app.transcript.push("needle entry".to_owned());
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('f'), Modifiers::CONTROL),
+        &mut wrapper,
+        now,
+    );
+    assert!(app.log_search_active);
+    for character in "needle".chars() {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(character), Modifiers::NONE),
+            &mut wrapper,
+            now,
+        );
+    }
+    let text = log_search_text(&app).to_string();
+    assert!(text.contains("Filter: needle"));
+    assert!(text.contains("needle entry"));
+    assert!(!text.contains("alpha line"));
+    app.handle_key(KeyCode::Escape.into(), &mut wrapper, now);
+    assert!(!app.log_search_active);
 }
 
 #[test]
@@ -3667,12 +3843,15 @@ fn real_wrapper_attach_requires_explicit_configuration() {
         .contains("LBE_WALL_ROOT is not configured"));
 }
 
+#[ignore = "requires a configured live LBE wall fixture; run explicitly"]
 #[test]
 fn real_wrapper_attaches_configured_project_truth_without_mock_state() {
     let mut wrapper = RealLbeWrapper::new();
-    if std::env::var_os("LBE_WALL_ROOT").is_none()
-        || std::env::var_os("LBE_TARGET_WORKSPACE").is_none()
-    {
+    if !fixture_env_gate(
+        "real_wrapper_attaches_configured_project_truth_without_mock_state",
+        &["LBE_WALL_ROOT", "LBE_TARGET_WORKSPACE"],
+        &[],
+    ) {
         assert_eq!(wrapper.connection_state(), RuntimeConnection::Disconnected);
         return;
     }
@@ -3725,6 +3904,7 @@ fn real_wrapper_attaches_configured_project_truth_without_mock_state() {
     );
 }
 
+#[ignore = "requires a configured live LBE wall fixture; run explicitly"]
 #[test]
 fn real_wrapper_attaches_session_only_without_task_identity() {
     let required = [
@@ -3733,9 +3913,11 @@ fn real_wrapper_attaches_session_only_without_task_identity() {
         "LBE_WALL_DATABASE",
         "LBE_SESSION_ID",
     ];
-    if required.iter().any(|name| std::env::var_os(name).is_none())
-        || std::env::var_os("LBE_TASK_ID").is_some()
-    {
+    if !fixture_env_gate(
+        "real_wrapper_attaches_session_only_without_task_identity",
+        &required,
+        &["LBE_TASK_ID"],
+    ) {
         return;
     }
 
@@ -3767,6 +3949,7 @@ fn real_wrapper_poll_returns_none_when_disconnected() {
     assert!(wrapper.poll_event(Instant::now()).unwrap().is_none());
 }
 
+#[ignore = "requires a configured live LBE wall fixture; run explicitly"]
 #[test]
 fn real_wrapper_refreshes_mcp_registry_through_authoritative_lbe() {
     let required = [
@@ -3776,7 +3959,11 @@ fn real_wrapper_refreshes_mcp_registry_through_authoritative_lbe() {
         "LBE_SESSION_ID",
         "LBE_CAPABILITY_REGISTRY",
     ];
-    if required.iter().any(|name| std::env::var_os(name).is_none()) {
+    if !fixture_env_gate(
+        "real_wrapper_refreshes_mcp_registry_through_authoritative_lbe",
+        &required,
+        &[],
+    ) {
         return;
     }
 
@@ -3802,6 +3989,7 @@ fn real_wrapper_refreshes_mcp_registry_through_authoritative_lbe() {
     )));
 }
 
+#[ignore = "requires a configured live LBE wall fixture; run explicitly"]
 #[test]
 fn real_wrapper_workspace_read_projects_agent_wall_receipt_and_evidence() {
     let required = [
@@ -3811,7 +3999,11 @@ fn real_wrapper_workspace_read_projects_agent_wall_receipt_and_evidence() {
         "LBE_SESSION_ID",
         "LBE_GUARD_INSPECTOR_CONFIG_PATH",
     ];
-    if required.iter().any(|name| std::env::var_os(name).is_none()) {
+    if !fixture_env_gate(
+        "real_wrapper_workspace_read_projects_agent_wall_receipt_and_evidence",
+        &required,
+        &[],
+    ) {
         return;
     }
 
@@ -3857,6 +4049,7 @@ fn real_wrapper_workspace_read_projects_agent_wall_receipt_and_evidence() {
     )));
 }
 
+#[ignore = "requires a configured live LBE wall fixture; run explicitly"]
 #[test]
 fn real_wrapper_workspace_list_projects_agent_wall_receipt_and_evidence() {
     let required = [
@@ -3866,7 +4059,11 @@ fn real_wrapper_workspace_list_projects_agent_wall_receipt_and_evidence() {
         "LBE_SESSION_ID",
         "LBE_GUARD_INSPECTOR_CONFIG_PATH",
     ];
-    if required.iter().any(|name| std::env::var_os(name).is_none()) {
+    if !fixture_env_gate(
+        "real_wrapper_workspace_list_projects_agent_wall_receipt_and_evidence",
+        &required,
+        &[],
+    ) {
         return;
     }
 
@@ -3912,7 +4109,7 @@ fn real_wrapper_workspace_list_projects_agent_wall_receipt_and_evidence() {
     )));
 }
 
-#[ignore]
+#[ignore = "requires a configured live LBE wall fixture; run explicitly"]
 #[test]
 fn real_wrapper_workspace_glob_projects_agent_wall_receipt_and_evidence() {
     let required = [
@@ -3921,7 +4118,11 @@ fn real_wrapper_workspace_glob_projects_agent_wall_receipt_and_evidence() {
         "LBE_WALL_DATABASE",
         "LBE_SESSION_ID",
     ];
-    if required.iter().any(|name| std::env::var_os(name).is_none()) {
+    if !fixture_env_gate(
+        "real_wrapper_workspace_glob_projects_agent_wall_receipt_and_evidence",
+        &required,
+        &[],
+    ) {
         return;
     }
 
@@ -3932,7 +4133,7 @@ fn real_wrapper_workspace_glob_projects_agent_wall_receipt_and_evidence() {
     wrapper
         .submit(
             UserRequest::GlobWorkspace {
-                pattern: "src/*.rs".to_owned(),
+                pattern: "*.py".to_owned(),
             },
             Instant::now(),
         )
@@ -3943,6 +4144,13 @@ fn real_wrapper_workspace_glob_projects_agent_wall_receipt_and_evidence() {
         events.push(event);
     }
 
+    assert!(events.iter().any(|event| matches!(
+        event,
+        LbeEvent::WorkspaceGlobReady { result }
+            if result.pattern == "*.py"
+                && !result.matches.is_empty()
+                && result.matches.iter().any(|entry| entry.path.ends_with(".py"))
+    )));
     assert!(events.iter().any(|event| matches!(
         event,
         LbeEvent::ToolRequested {
@@ -3967,7 +4175,7 @@ fn real_wrapper_workspace_glob_projects_agent_wall_receipt_and_evidence() {
     )));
 }
 
-#[ignore]
+#[ignore = "requires a configured live LBE wall fixture; run explicitly"]
 #[test]
 fn real_wrapper_workspace_search_projects_agent_wall_receipt_and_evidence() {
     let required = [
@@ -3976,7 +4184,11 @@ fn real_wrapper_workspace_search_projects_agent_wall_receipt_and_evidence() {
         "LBE_WALL_DATABASE",
         "LBE_SESSION_ID",
     ];
-    if required.iter().any(|name| std::env::var_os(name).is_none()) {
+    if !fixture_env_gate(
+        "real_wrapper_workspace_search_projects_agent_wall_receipt_and_evidence",
+        &required,
+        &[],
+    ) {
         return;
     }
 
@@ -4022,6 +4234,7 @@ fn real_wrapper_workspace_search_projects_agent_wall_receipt_and_evidence() {
     )));
 }
 
+#[ignore = "requires a configured live LBE wall fixture; run explicitly"]
 #[test]
 fn real_wrapper_workspace_patch_projects_agent_wall_receipt_and_evidence() {
     let required = [
@@ -4033,7 +4246,11 @@ fn real_wrapper_workspace_patch_projects_agent_wall_receipt_and_evidence() {
         "LBE_PATCH_TEST_CONTENT",
         "LBE_PATCH_TEST_EXPECTED_SHA256",
     ];
-    if required.iter().any(|name| std::env::var_os(name).is_none()) {
+    if !fixture_env_gate(
+        "real_wrapper_workspace_patch_projects_agent_wall_receipt_and_evidence",
+        &required,
+        &[],
+    ) {
         return;
     }
 
@@ -4081,6 +4298,7 @@ fn real_wrapper_workspace_patch_projects_agent_wall_receipt_and_evidence() {
     )));
 }
 
+#[ignore = "requires a configured live LBE wall fixture; run explicitly"]
 #[test]
 fn real_wrapper_registered_process_projects_agent_wall_receipt_and_evidence() {
     let required = [
@@ -4090,7 +4308,11 @@ fn real_wrapper_registered_process_projects_agent_wall_receipt_and_evidence() {
         "LBE_SESSION_ID",
         "LBE_GUARD_INSPECTOR_CONFIG_PATH",
     ];
-    if required.iter().any(|name| std::env::var_os(name).is_none()) {
+    if !fixture_env_gate(
+        "real_wrapper_registered_process_projects_agent_wall_receipt_and_evidence",
+        &required,
+        &[],
+    ) {
         return;
     }
     let mut wrapper = RealLbeWrapper::new();
@@ -4136,6 +4358,70 @@ fn real_wrapper_registered_process_projects_agent_wall_receipt_and_evidence() {
 #[test]
 fn real_wrapper_next_wake_is_none_when_disconnected() {
     let wrapper = RealLbeWrapper::new();
+    assert!(wrapper.next_wake(Instant::now()).is_none());
+}
+
+#[test]
+fn real_wrapper_provider_refresh_runs_in_background_without_blocking_poll() {
+    let mut wrapper = RealLbeWrapper::new();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    wrapper.start_provider_refresh_for_test(move || {
+        let _ = started_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        Ok(ProviderCatalogRefresh {
+            provider_ids: vec![ProviderId::OpenAiCompatible],
+            providers: vec![ProviderProjection {
+                provider_id: ProviderId::OpenAiCompatible,
+                auth_state: AuthState::Ready,
+                health: ProviderHealth::Ready,
+                is_local: false,
+            }],
+            models: vec![],
+        })
+    });
+
+    assert!(matches!(
+        wrapper.poll_event(Instant::now()).unwrap(),
+        Some(LbeEvent::ProviderDiscoveryStarted)
+    ));
+    // The loader thread is still blocked on the second channel. Polling must
+    // return immediately with no catalog events instead of waiting on it.
+    let poll_started = Instant::now();
+    assert!(wrapper.poll_event(Instant::now()).unwrap().is_none());
+    assert!(poll_started.elapsed() < Duration::from_millis(200));
+    assert!(wrapper.next_wake(Instant::now()).is_some());
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("background provider loader should start");
+
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut catalog_discovered = false;
+    let mut models_discovered = false;
+    let mut discovery_completed = false;
+    while Instant::now() < deadline && !discovery_completed {
+        match wrapper.poll_event(Instant::now()).unwrap() {
+            Some(LbeEvent::ProviderCatalogDiscovered { providers }) => {
+                assert_eq!(providers.len(), 1);
+                catalog_discovered = true;
+            }
+            Some(LbeEvent::ModelCatalogDiscovered { models }) => {
+                assert!(models.is_empty());
+                models_discovered = true;
+            }
+            Some(LbeEvent::ProviderDiscoveryCompleted { providers }) => {
+                assert_eq!(providers, vec![ProviderId::OpenAiCompatible]);
+                discovery_completed = true;
+            }
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    assert!(catalog_discovered);
+    assert!(models_discovered);
+    assert!(discovery_completed);
+    assert_eq!(wrapper.snapshot().providers.len(), 1);
     assert!(wrapper.next_wake(Instant::now()).is_none());
 }
 
@@ -4198,6 +4484,7 @@ fn real_wrapper_disconnect_retains_only_historical_projection_contents() {
     assert_ne!(after.connection, RuntimeConnection::Connected);
 }
 
+#[ignore = "requires a configured live LBE wall fixture; run explicitly"]
 #[test]
 fn real_wrapper_reconnect_success_replaces_authority_when_real_state_exists() {
     let required = [
@@ -4206,15 +4493,17 @@ fn real_wrapper_reconnect_success_replaces_authority_when_real_state_exists() {
         "LBE_WALL_DATABASE",
         "LBE_SESSION_ID",
     ];
-    if required.iter().any(|name| std::env::var_os(name).is_none())
-        || std::env::var_os("LBE_TASK_ID").is_some()
-    {
+    if !fixture_env_gate(
+        "real_wrapper_reconnect_success_replaces_authority_when_real_state_exists",
+        &required,
+        &["LBE_TASK_ID"],
+    ) {
         return;
     }
     let mut wrapper = RealLbeWrapper::new();
-    if wrapper.attach().is_err() {
-        return;
-    }
+    wrapper
+        .attach()
+        .expect("configured Agent Wall must attach before reconnect");
     wrapper.disconnect();
     assert_ne!(wrapper.connection_state(), RuntimeConnection::Connected);
     wrapper
@@ -4231,6 +4520,7 @@ fn real_wrapper_reconnect_success_replaces_authority_when_real_state_exists() {
     assert_eq!(snapshot.turn_id, None);
 }
 
+#[ignore = "requires a configured live LBE wall fixture; run explicitly"]
 #[test]
 fn real_wrapper_runtime_refresh_reprojects_authoritative_state_when_connected() {
     let required = [
@@ -4239,15 +4529,17 @@ fn real_wrapper_runtime_refresh_reprojects_authoritative_state_when_connected() 
         "LBE_WALL_DATABASE",
         "LBE_SESSION_ID",
     ];
-    if required.iter().any(|name| std::env::var_os(name).is_none())
-        || std::env::var_os("LBE_TASK_ID").is_some()
-    {
+    if !fixture_env_gate(
+        "real_wrapper_runtime_refresh_reprojects_authoritative_state_when_connected",
+        &required,
+        &["LBE_TASK_ID"],
+    ) {
         return;
     }
     let mut wrapper = RealLbeWrapper::new();
-    if wrapper.attach().is_err() {
-        return;
-    }
+    wrapper
+        .attach()
+        .expect("configured Agent Wall must attach before runtime refresh");
     let before = wrapper.snapshot();
     wrapper
         .submit(UserRequest::RefreshRuntimeSnapshot, Instant::now())
@@ -4774,13 +5066,14 @@ fn real_wrapper_does_not_fabricate_lineage_or_checkpoint_or_memory() {
     let _ = snap;
 }
 
+#[ignore = "requires a configured live LBE wall fixture; run explicitly"]
 #[test]
 fn real_wrapper_attach_fails_closed_without_lbe_wall_database() {
-    let wall_root = std::env::var_os("LBE_WALL_ROOT");
-    let target = std::env::var_os("LBE_TARGET_WORKSPACE");
-    let database = std::env::var_os("LBE_WALL_DATABASE");
-    let session_id = std::env::var_os("LBE_SESSION_ID");
-    if wall_root.is_none() || target.is_none() || database.is_some() || session_id.is_none() {
+    if !fixture_env_gate(
+        "real_wrapper_attach_fails_closed_without_lbe_wall_database",
+        &["LBE_WALL_ROOT", "LBE_TARGET_WORKSPACE", "LBE_SESSION_ID"],
+        &["LBE_WALL_DATABASE"],
+    ) {
         return;
     }
     let mut wrapper = RealLbeWrapper::new();
@@ -4796,13 +5089,14 @@ fn real_wrapper_attach_fails_closed_without_lbe_wall_database() {
     assert!(wrapper.snapshot().project_truth.is_none());
 }
 
+#[ignore = "requires a configured live LBE wall fixture; run explicitly"]
 #[test]
 fn real_wrapper_attach_fails_closed_without_lbe_session_id() {
-    let wall_root = std::env::var_os("LBE_WALL_ROOT");
-    let target = std::env::var_os("LBE_TARGET_WORKSPACE");
-    let database = std::env::var_os("LBE_WALL_DATABASE");
-    let session_id = std::env::var_os("LBE_SESSION_ID");
-    if wall_root.is_none() || target.is_none() || database.is_none() || session_id.is_some() {
+    if !fixture_env_gate(
+        "real_wrapper_attach_fails_closed_without_lbe_session_id",
+        &["LBE_WALL_ROOT", "LBE_TARGET_WORKSPACE", "LBE_WALL_DATABASE"],
+        &["LBE_SESSION_ID"],
+    ) {
         return;
     }
     let mut wrapper = RealLbeWrapper::new();
@@ -4818,19 +5112,26 @@ fn real_wrapper_attach_fails_closed_without_lbe_session_id() {
     assert!(wrapper.snapshot().project_truth.is_none());
 }
 
+#[ignore = "requires a configured live LBE wall fixture; run explicitly"]
 #[test]
 fn real_wrapper_attach_retains_session_context_when_both_projections_succeed() {
-    let wall_root = std::env::var_os("LBE_WALL_ROOT");
-    let target = std::env::var_os("LBE_TARGET_WORKSPACE");
-    let database = std::env::var_os("LBE_WALL_DATABASE");
-    let session_id = std::env::var_os("LBE_SESSION_ID");
-    if wall_root.is_none() || target.is_none() || database.is_none() || session_id.is_none() {
+    let required = [
+        "LBE_WALL_ROOT",
+        "LBE_TARGET_WORKSPACE",
+        "LBE_WALL_DATABASE",
+        "LBE_SESSION_ID",
+    ];
+    if !fixture_env_gate(
+        "real_wrapper_attach_retains_session_context_when_both_projections_succeed",
+        &required,
+        &[],
+    ) {
         return;
     }
     let mut wrapper = RealLbeWrapper::new();
-    if wrapper.attach().is_err() {
-        return;
-    }
+    wrapper
+        .attach()
+        .expect("configured Agent Wall must attach before session context projection");
     let snapshot = wrapper.snapshot();
     assert_eq!(snapshot.connection, RuntimeConnection::Connected);
     assert!(snapshot.project_truth.is_some());
@@ -5385,6 +5686,29 @@ fn workspace_glob_payload_requires_matching_paths_and_count() {
 }
 
 #[test]
+fn workspace_glob_empty_result_projects_zero_matches_without_evidence() {
+    let payload = serde_json::json!({
+        "matches": [],
+        "match_count": 0
+    });
+    workspace_glob_matches(&payload).unwrap();
+    let projection = workspace_glob_projection(
+        &payload,
+        "src/*.rs",
+        None,
+        Some("receipt-empty-glob".to_owned()),
+    )
+    .unwrap();
+    assert_eq!(projection.pattern, "src/*.rs");
+    assert!(projection.matches.is_empty());
+    assert!(projection.evidence_ref.is_none());
+    assert_eq!(
+        projection.receipt_id.as_deref(),
+        Some("receipt-empty-glob")
+    );
+}
+
+#[test]
 fn workspace_search_payload_requires_results_and_consistent_counts() {
     let missing = workspace_search_results(&serde_json::json!({"results": []})).unwrap_err();
     assert!(missing.message.contains("indexed_result_count"));
@@ -5428,4 +5752,148 @@ fn workspace_patch_payload_requires_complete_governed_result() {
         "patch": "-before\n+after\n"
     }))
     .unwrap();
+}
+
+#[test]
+fn single_provider_config_does_not_validate_unrelated_accounts() {
+    use crate::wrapper::provider_check_applies;
+    assert!(provider_check_applies(Some("openrouter"), ProviderId::OpenRouter));
+    assert!(!provider_check_applies(Some("openrouter"), ProviderId::Anthropic));
+    assert!(provider_check_applies(None, ProviderId::Anthropic));
+}
+
+#[test]
+fn inspectors_use_runtime_workspace_and_leave_unreported_usage_unknown() {
+    let mut app = App::with_snapshot(LbeSnapshot::default());
+    let mut ctx: SessionContextProjection = serde_json::from_str(
+        &build_minimal_session_context("ws", "session", "C:/test")).unwrap();
+    ctx.data.workspace.branch = "feature-x".into();
+    ctx.data.workspace.status_short = vec!["M  staged".into(), "?? new".into(), " M edited".into()];
+    app.snapshot.session_context = Some(ctx);
+    let git = mock_panel_text_for_app(MockPanel::Changes, &app).to_string();
+    assert!(git.contains("Workspace changes"));
+    assert!(git.contains("feature-x"));
+    assert!(git.contains("Select a file to compare its revisions"));
+    assert!(git.lines().any(|line| line.trim_start().starts_with("Staged changes") && line.trim_end().ends_with('1')));
+    assert!(git.lines().any(|line| line.trim_start().starts_with("Working tree") && line.trim_end().ends_with('2')));
+    let context = mock_panel_text_for_app(MockPanel::Context, &app).to_string();
+    assert!(context.contains("Input tokens   —"));
+}
+
+#[test]
+fn escape_cancels_patch_review_before_closing_workspace_file() {
+    let mut app = App::default();
+    let mut wrapper = RecordingWrapper::new();
+    app.workspace_file = Some(WorkspaceFile {
+        path: "file.txt".to_owned(),
+        content: "before".to_owned(),
+        content_sha256: "abc".to_owned(),
+        evidence_ref: None,
+        receipt_id: None,
+    });
+    app.handle_command("/patch file.txt abc replacement", &mut wrapper);
+
+    app.dismiss_or_reject(&mut wrapper);
+
+    assert_eq!(app.phase, Phase::Welcome);
+    assert!(app.pending_patch.is_none());
+    assert!(app.workspace_file.is_some());
+    assert!(app
+        .transcript
+        .iter()
+        .any(|line| line.contains("review cancelled")));
+}
+
+#[test]
+fn pending_approval_renders_above_an_open_workspace_file() {
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+    let mut app = App::default();
+    app.workspace_file = Some(WorkspaceFile {
+        path: "secret.txt".to_owned(),
+        content: "FILE_CONTENT_SHOULD_NOT_HIDE_APPROVAL".to_owned(),
+        content_sha256: "abc".to_owned(),
+        evidence_ref: None,
+        receipt_id: None,
+    });
+    app.phase = Phase::AwaitingApproval {
+        approval_id: "approval-visible".to_owned(),
+        proposal: "AUTHORIZATION REQUIRED - modify".to_owned(),
+    };
+    terminal
+        .draw(|frame| draw(frame, &app))
+        .expect("frame should render");
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains("Approval required"), "rendered: {rendered}");
+    assert!(rendered.contains("approval-visible"));
+    assert!(rendered.contains("AUTHORIZATION REQUIRED - modify"));
+    assert!(rendered.contains("Enter approves this request - Esc rejects it"));
+    assert!(!rendered.contains("FILE_CONTENT_SHOULD_NOT_HIDE_APPROVAL"));
+}
+
+#[test]
+fn escape_rejects_pending_approval_before_dismissing_open_workspace_file() {
+    let mut app = App::default();
+    let mut wrapper = RecordingWrapper::new();
+    app.workspace_file = Some(WorkspaceFile {
+        path: "file.txt".to_owned(),
+        content: "before".to_owned(),
+        content_sha256: "abc".to_owned(),
+        evidence_ref: None,
+        receipt_id: None,
+    });
+    app.phase = Phase::AwaitingApproval {
+        approval_id: "approval-x".to_owned(),
+        proposal: "AUTHORIZATION REQUIRED".to_owned(),
+    };
+    app.pending_patch = Some(crate::app::PendingPatch {
+        operation_id: Some("op-x".to_owned()),
+        approval_id: Some("approval-x".to_owned()),
+        authorization_requested: false,
+        submitted: false,
+        path: "file.txt".to_owned(),
+        expected_sha256: "abc".to_owned(),
+        content: "replacement".to_owned(),
+    });
+
+    app.dismiss_or_reject(&mut wrapper);
+
+    assert!(matches!(
+        wrapper.requests.last(),
+        Some(UserRequest::Reject { approval_id }) if approval_id == "approval-x"
+    ));
+    assert!(app.pending_patch.is_none());
+    assert!(app.workspace_file.is_some());
+}
+
+#[test]
+fn modal_patch_and_approval_phases_do_not_accumulate_hidden_input() {
+    let mut app = App::default();
+    let mut wrapper = RecordingWrapper::new();
+    let now = Instant::now();
+    app.phase = Phase::AwaitingApproval {
+        approval_id: "approval-x".to_owned(),
+        proposal: "AUTHORIZATION REQUIRED".to_owned(),
+    };
+    for character in ['/', 'r', 'e'] {
+        app.handle_key(KeyCode::Char(character).into(), &mut wrapper, now);
+    }
+    app.handle_key(KeyCode::Backspace.into(), &mut wrapper, now);
+    assert!(app.input.is_empty());
+
+    app.phase = Phase::PatchReview {
+        path: "file.txt".to_owned(),
+        expected_sha256: "abc".to_owned(),
+        replacement_content: "replacement".to_owned(),
+    };
+    for character in ['x', 'y'] {
+        app.handle_key(KeyCode::Char(character).into(), &mut wrapper, now);
+    }
+    assert!(app.input.is_empty());
 }

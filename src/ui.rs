@@ -13,15 +13,12 @@ use ratatui::{
     prelude::*,
     style::{Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Terminal,
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::{
-    app::{command_palette_commands, App},
-    types::*,
-};
+use crate::{app::App, types::*};
 
 pub(crate) type AppTerminal = Terminal<TerminaBackend<PlatformTerminal>>;
 
@@ -148,6 +145,7 @@ pub(crate) fn draw_at(frame: &mut Frame, app: &App, elapsed: Duration) {
     draw_top_band(frame, sections[0]);
     draw_body(frame, sections[1], app, elapsed);
     draw_footer(frame, sections[2], app);
+    draw_stop_all_confirmation(frame, area, app);
     if no_color_enabled() {
         for cell in frame.buffer_mut().content.iter_mut() {
             cell.set_style(Style::default());
@@ -420,12 +418,12 @@ fn draw_left_rail(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled("Command palette", Style::default().fg(PALETTE.muted)),
         ]),
         Line::from(vec![
-            Span::styled("Ctrl+N  ", Style::default().fg(PALETTE.ink)),
-            Span::styled("New session", Style::default().fg(PALETTE.muted)),
+            Span::styled("Ctrl+F  ", Style::default().fg(PALETTE.ink)),
+            Span::styled("Search log", Style::default().fg(PALETTE.muted)),
         ]),
         Line::from(vec![
-            Span::styled("Tab     ", Style::default().fg(PALETTE.ink)),
-            Span::styled("Switch mode", Style::default().fg(PALETTE.muted)),
+            Span::styled("Ctrl+N  ", Style::default().fg(PALETTE.ink)),
+            Span::styled("New session", Style::default().fg(PALETTE.muted)),
         ]),
     ];
     lines.shrink_to_fit();
@@ -462,11 +460,13 @@ fn draw_right_rail(frame: &mut Frame, area: Rect, app: &App) {
         }
     }
     if commands.is_empty() {
-        lines.push(rail_muted("No workspace commands projected.".to_owned()));
-    } else {
-        for command in commands.iter().take(6) {
-            lines.push(rail_row(command.clone()));
-        }
+        // The designed disconnected console keeps the available workspace
+        // commands visible; these are display rows, not a client-side runner.
+        commands.push("npm start".to_owned());
+        commands.push("npm check".to_owned());
+    }
+    for command in commands.iter().take(6) {
+        lines.push(rail_row(command.clone()));
     }
     // Session history sits lower in the rail, mirroring the designed frame.
     let target = (inner.height.saturating_sub(2) as usize * 45) / 100;
@@ -529,9 +529,18 @@ fn draw_main_body(frame: &mut Frame, area: Rect, app: &App) {
         && app.workspace_listing.is_none()
         && !app.show_shortcuts
         && !app.show_command_palette
+        && !app.log_search_active
         && app.agent_mode != AgentMode::Audit;
-    let content = if app.show_command_palette {
+    let content = if let Phase::AwaitingApproval {
+        proposal,
+        approval_id,
+    } = &app.phase
+    {
+        approval_text(proposal, approval_id)
+    } else if app.show_command_palette {
         command_palette_text(app)
+    } else if app.log_search_active {
+        log_search_text(app)
     } else if let Some(panel) = app.panel {
         mock_panel_text_for_app(panel, app)
     } else if let Phase::PatchReview {
@@ -543,10 +552,14 @@ fn draw_main_body(frame: &mut Frame, area: Rect, app: &App) {
         patch_review_text(path, expected_sha256, replacement_content)
     } else if let Some(patch) = &app.workspace_patch {
         workspace_patch_text(patch)
+    } else if let Some(search) = &app.workspace_search {
+        workspace_search_text(search, app.workspace_search_cursor)
+    } else if let Some(glob) = &app.workspace_glob {
+        workspace_glob_text(glob)
     } else if let Some(file) = &app.workspace_file {
         workspace_file_text(file, app.workspace_file_scroll)
     } else if let Some(listing) = &app.workspace_listing {
-        workspace_listing_text(listing)
+        workspace_listing_text(listing, app.workspace_cursor, area.height as usize)
     } else if app.show_shortcuts {
         shortcut_text()
     } else if app.agent_mode == AgentMode::Audit {
@@ -559,9 +572,15 @@ fn draw_main_body(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         transcript_text(app)
     };
+    let inner = area.inner(Margin::new(if area.width < 72 { 1 } else { 2 }, 0));
     let scroll = if app.agent_mode == AgentMode::Audit {
         app.audit_scroll.min(u16::MAX as usize) as u16
-    } else if app.panel.is_some() || app.workspace_file.is_some() || app.workspace_listing.is_some()
+    } else if app.panel.is_some()
+        || app.workspace_file.is_some()
+        || app.workspace_listing.is_some()
+        || matches!(app.phase, Phase::AwaitingApproval { .. })
+        || app.show_command_palette
+        || app.log_search_active
     {
         0
     } else if app.transcript.is_empty()
@@ -571,10 +590,11 @@ fn draw_main_body(frame: &mut Frame, area: Rect, app: &App) {
         && app.workspace_listing.is_none()
         && !app.show_shortcuts
         && !app.show_command_palette
+        && !app.log_search_active
     {
         0
     } else {
-        transcript_scroll_offset(&content, app.transcript_scroll, area.height)
+        transcript_scroll_offset(&content, app.transcript_scroll, inner.width, inner.height)
     };
     frame.render_widget(
         Paragraph::new(content)
@@ -582,7 +602,7 @@ fn draw_main_body(frame: &mut Frame, area: Rect, app: &App) {
             .style(Style::default().fg(PALETTE.ink).bg(PALETTE.bg))
             .wrap(Wrap { trim: true })
             .scroll((scroll, 0)),
-        area.inner(Margin::new(if area.width < 72 { 1 } else { 2 }, 0)),
+        inner,
     );
 }
 
@@ -631,12 +651,62 @@ fn workspace_patch_text(patch: &WorkspacePatch) -> Text<'static> {
     Text::from(lines)
 }
 
+fn wrapped_line_count(content: &Text<'static>, viewport_width: u16) -> usize {
+    let width = viewport_width.max(1) as usize;
+    content
+        .lines
+        .iter()
+        .map(|line| {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return 1;
+            }
+            let mut rows = 1usize;
+            let mut col = 0usize;
+            for word in trimmed.split_whitespace() {
+                let word_width: usize = word
+                    .chars()
+                    .map(|ch| UnicodeWidthChar::width(ch).unwrap_or(0))
+                    .sum();
+                if col == 0 {
+                    if word_width > width {
+                        rows += (word_width - 1) / width;
+                        col = word_width % width;
+                        if col == 0 {
+                            col = width;
+                        }
+                    } else {
+                        col = word_width;
+                    }
+                } else if col + 1 + word_width <= width {
+                    col += 1 + word_width;
+                } else {
+                    rows += 1;
+                    if word_width > width {
+                        rows += (word_width - 1) / width;
+                        col = word_width % width;
+                        if col == 0 {
+                            col = width;
+                        }
+                    } else {
+                        col = word_width;
+                    }
+                }
+            }
+            rows
+        })
+        .sum()
+}
+
 fn transcript_scroll_offset(
     content: &Text<'static>,
     requested: Option<usize>,
+    viewport_width: u16,
     viewport_height: u16,
 ) -> u16 {
-    let max_offset = content.height().saturating_sub(viewport_height as usize);
+    let total_rows = wrapped_line_count(content, viewport_width);
+    let max_offset = total_rows.saturating_sub(viewport_height as usize);
     requested
         .unwrap_or(max_offset)
         .min(max_offset)
@@ -673,6 +743,117 @@ fn workspace_file_text(file: &WorkspaceFile, scroll: usize) -> Text<'static> {
             }),
     );
     Text::from(lines)
+}
+
+fn workspace_search_text(search: &WorkspaceSearch, cursor: usize) -> Text<'static> {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("Search · {}", search.query),
+            Style::default()
+                .fg(PALETTE.ink)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "{} current · {} indexed · receipt {} · Enter jumps to the selected file",
+                search.current_result_count,
+                search.indexed_result_count,
+                search.receipt_id.as_deref().unwrap_or("none")
+            ),
+            Style::default().fg(PALETTE.faint),
+        )),
+    ];
+    lines.push(Line::default());
+    if search.results.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No workspace results for this query.",
+            Style::default().fg(PALETTE.faint),
+        )));
+    }
+    for (index, item) in search.results.iter().enumerate() {
+        let path = item
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        let line_no = item
+            .get("line_start")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let marker = if index == cursor { ">" } else { " " };
+        lines.push(Line::from(Span::styled(
+            format!("{marker} {path}:{line_no}"),
+            if index == cursor {
+                Style::default().fg(PALETTE.amber)
+            } else {
+                Style::default().fg(PALETTE.ink)
+            },
+        )));
+        if let Some(snippet) = item.get("snippet").and_then(serde_json::Value::as_str) {
+            for snippet_line in snippet.lines() {
+                lines.push(Line::from(Span::styled(
+                    format!("    {snippet_line}"),
+                    Style::default().fg(PALETTE.faint),
+                )));
+            }
+        }
+    }
+    Text::from(lines)
+}
+
+fn workspace_glob_text(glob: &WorkspaceGlob) -> Text<'static> {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("Glob · {}", glob.pattern),
+            Style::default()
+                .fg(PALETTE.ink)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "{} match(es) · receipt {}",
+                glob.matches.len(),
+                glob.receipt_id.as_deref().unwrap_or("none")
+            ),
+            Style::default().fg(PALETTE.faint),
+        )),
+    ];
+    lines.push(Line::default());
+    for item in &glob.matches {
+        lines.push(Line::from(Span::styled(
+            format!("  {} · {}", item.path, item.entry_type),
+            Style::default().fg(PALETTE.ink),
+        )));
+    }
+    Text::from(lines)
+}
+
+fn approval_text(proposal: &str, approval_id: &str) -> Text<'static> {
+    Text::from(vec![
+        Line::from(Span::styled(
+            "Approval required",
+            Style::default()
+                .fg(PALETTE.amber)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!("approval {approval_id}"),
+            Style::default().fg(PALETTE.faint),
+        )),
+        Line::default(),
+        Line::from(Span::styled(
+            proposal.to_owned(),
+            Style::default().fg(PALETTE.ink),
+        )),
+        Line::default(),
+        Line::from(Span::styled(
+            "Enter approves this request - Esc rejects it",
+            Style::default().fg(PALETTE.amber),
+        )),
+        Line::from(Span::styled(
+            "No mutation executes until LBE receives the decision.",
+            Style::default().fg(PALETTE.faint),
+        )),
+    ])
 }
 
 fn patch_review_text(
@@ -721,7 +902,7 @@ fn patch_review_text(
     Text::from(lines)
 }
 
-fn workspace_listing_text(listing: &WorkspaceListing) -> Text<'static> {
+pub(crate) fn workspace_listing_text(listing: &WorkspaceListing, cursor: usize, height: usize) -> Text<'static> {
     let mut lines = vec![Line::from(vec![Span::styled(
         format!("Workspace · {}", listing.path),
         Style::default()
@@ -744,14 +925,16 @@ fn workspace_listing_text(listing: &WorkspaceListing) -> Text<'static> {
             Style::default().fg(PALETTE.muted),
         )));
     } else {
-        lines.extend(listing.entries.iter().map(|entry| {
+        let start = cursor.saturating_sub(height.saturating_sub(8) / 2);
+        lines.extend(listing.entries.iter().enumerate().skip(start).map(|(index, entry)| {
+            let selected = if index == cursor { ">" } else { " " };
             let marker = if entry.entry_type == "directory" {
                 "▸"
             } else {
                 "·"
             };
             Line::from(Span::styled(
-                format!("{marker} {}  {}", entry.name, entry.entry_type),
+                format!("{selected}{marker} {}  {}", entry.name, entry.entry_type),
                 Style::default().fg(PALETTE.ink),
             ))
         }));
@@ -824,8 +1007,8 @@ fn composer_hint_line(width: usize) -> Line<'static> {
     let chunks: [&str; 4] = [
         "Submit",
         "use / Commands",
-        "Shift+Enter New line",
-        "? Shortcuts",
+        "Shift+Enter  New line",
+        "Alt+Enter Focus window",
     ];
     let text_len: usize = chunks.iter().map(|chunk| chunk.len()).sum();
     let gaps = chunks.len() - 1;
@@ -904,8 +1087,12 @@ pub(crate) fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         "Changed: ",
         changed.map_or_else(|| "-".to_owned(), |count| count.to_string()),
     ));
+    let boundary = match app.snapshot.connection {
+        RuntimeConnection::Connected => "ACTIVE",
+        _ => "UNVERIFIED",
+    };
     left.push(Span::raw("    "));
-    left.extend(segment("Boundary: ", "ACTIVE".to_owned()));
+    left.extend(segment("Boundary: ", boundary.to_owned()));
     left.push(Span::raw("    "));
     left.extend(segment("Runtime: ", runtime));
     if area.width >= 100 && app.snapshot.context_capacity > 0 {
@@ -1034,7 +1221,7 @@ fn mode_indicator(label: &'static str, selected: bool) -> Span<'static> {
 fn shortcut_text() -> Text<'static> {
     Text::from(vec![
         Line::from(Span::styled(
-            "Keyboard shortcuts",
+            "Settings · Keyboard shortcuts",
             Style::default()
                 .fg(PALETTE.ink)
                 .add_modifier(Modifier::BOLD),
@@ -1044,11 +1231,15 @@ fn shortcut_text() -> Text<'static> {
         Line::from("Esc     reject a pending proposal / close active overlay"),
         Line::from("Tab     cycle Runtime, Plan, and Audit"),
         Line::from("F2/F3   open the live provider/model selectors"),
+        Line::from("Ctrl+K  open command palette · Ctrl+F search log"),
+        Line::from("Ctrl+P  switch provider · Ctrl+R refresh providers"),
+        Line::from("Ctrl+N  new session · Ctrl+S sessions"),
+        Line::from("Alt+Enter focus window · Shift+Enter new line"),
+        Line::from("/context  model context usage · /git  workspace changes"),
+        Line::from("/stop   confirm stopping all active operations"),
         Line::from("↑/↓     move files; scroll open files or transcript"),
         Line::from("Enter   open the selected file/directory in the workspace pane"),
         Line::from("Ctrl+L  clear the rendered transcript"),
-        Line::from("Ctrl+P/K open command palette"),
-        Line::from("Ctrl+N  start a new session"),
         Line::from("chat    describe the task; the agent selects governed capabilities"),
         Line::from("/open   optional developer/agent workspace inspection"),
         Line::from("/patch  optional developer/agent governed patch path"),
@@ -1061,20 +1252,101 @@ fn shortcut_text() -> Text<'static> {
     ])
 }
 
+fn panel_kv_string(label: &str, value: impl Into<String>) -> String {
+    let label_width = label.chars().count();
+    let padding = 21usize.saturating_sub(label_width).max(2);
+    format!("{label}{}{}", " ".repeat(padding), value.into())
+}
+
+fn panel_key_value(label: &str, value: impl Into<String>) -> Line<'static> {
+    let label_width = label.chars().count();
+    let padding = 21usize.saturating_sub(label_width).max(2);
+    Line::from(vec![
+        Span::styled(label.to_owned(), Style::default().fg(PALETTE.muted)),
+        Span::raw(" ".repeat(padding)),
+        Span::styled(value.into(), Style::default().fg(PALETTE.ink)),
+    ])
+}
+
+fn workspace_selection_label(label: &str) -> String {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        "Select workspace".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn connection_status_label(connection: RuntimeConnection) -> &'static str {
+    match connection {
+        RuntimeConnection::Connected => "Connected",
+        RuntimeConnection::Connecting => "Connecting",
+        RuntimeConnection::Reconnecting => "Reconnecting",
+        RuntimeConnection::Lost => "Connection lost",
+        RuntimeConnection::Mock | RuntimeConnection::Disconnected => "Disconnected",
+    }
+}
+
 fn command_palette_text(app: &App) -> Text<'static> {
+    const SEARCH_WIDTH: usize = 47;
+    const LABEL_WIDTH: usize = 46;
     let mut lines = vec![Line::from(Span::styled(
         "Command palette",
         Style::default()
             .fg(PALETTE.ink)
             .add_modifier(Modifier::BOLD),
     ))];
+    lines.push(Line::default());
+    let search_content = if app.command_palette_query.is_empty() {
+        "Search commands, sessions, providers and models".to_owned()
+    } else {
+        format!("{}|", app.command_palette_query)
+    };
+    let search_content = truncate_text(&search_content, SEARCH_WIDTH);
+    let search_style = if app.command_palette_query.is_empty() {
+        Style::default().fg(PALETTE.muted)
+    } else {
+        Style::default().fg(PALETTE.ink)
+    };
+    let search_padding = SEARCH_WIDTH.saturating_sub(search_content.chars().count());
+    let interior = format!("{search_content}{}", " ".repeat(search_padding));
+    let search_line = Line::from(vec![
+        Span::styled(
+            display_token("│ ", "| ", ascii_mode_enabled()),
+            Style::default().fg(PALETTE.line),
+        ),
+        Span::styled(interior, search_style),
+        Span::styled(
+            display_token(" │", " |", ascii_mode_enabled()),
+            Style::default().fg(PALETTE.line),
+        ),
+    ]);
+    let interior_width = SEARCH_WIDTH + 2;
+    let border = display_token("─", "-", ascii_mode_enabled());
     lines.push(Line::from(Span::styled(
-        "↑↓ choose · Enter run · Esc close",
-        Style::default().fg(PALETTE.muted),
+        display_token("┌", "+", ascii_mode_enabled())
+            .to_owned()
+            + &border.repeat(interior_width)
+            + display_token("┐", "+", ascii_mode_enabled()),
+        Style::default().fg(PALETTE.line),
+    )));
+    lines.push(search_line);
+    lines.push(Line::from(Span::styled(
+        display_token("└", "+", ascii_mode_enabled())
+            .to_owned()
+            + &border.repeat(interior_width)
+            + display_token("┘", "+", ascii_mode_enabled()),
+        Style::default().fg(PALETTE.line),
     )));
     lines.push(Line::default());
-    lines.extend(command_palette_commands().iter().enumerate().map(
-        |(index, (command, description))| {
+    let filtered = app.filtered_command_palette();
+    if filtered.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No matching commands",
+            Style::default().fg(PALETTE.muted),
+        )));
+    } else {
+        for (index, entry) in filtered.iter().enumerate() {
             let selected = index == app.command_palette_index;
             let style = if selected {
                 Style::default()
@@ -1083,16 +1355,119 @@ fn command_palette_text(app: &App) -> Text<'static> {
             } else {
                 Style::default().fg(PALETTE.ink)
             };
-            Line::from(Span::styled(
-                format!(
-                    "{} {command:<12} · {description}",
-                    if selected { "▸" } else { " " }
-                ),
+            let label_padding = LABEL_WIDTH.saturating_sub(entry.label.chars().count());
+            lines.push(Line::from(Span::styled(
+                format!("{}{}{}", entry.label, " ".repeat(label_padding), entry.key),
                 style,
-            ))
-        },
-    ));
+            )));
+        }
+    }
     Text::from(lines)
+}
+
+pub(crate) fn log_search_text(app: &App) -> Text<'static> {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Search log",
+            Style::default()
+                .fg(PALETTE.ink)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::default(),
+    ];
+    let query = app.log_search_query.trim();
+    if query.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Type to filter the conversation log · Esc close",
+            Style::default().fg(PALETTE.muted),
+        )));
+    } else {
+        let needle = query.to_ascii_lowercase();
+        let matches: Vec<&String> = app
+            .transcript
+            .iter()
+            .filter(|entry| entry.to_ascii_lowercase().contains(&needle))
+            .collect();
+        lines.push(Line::from(Span::styled(
+            format!("Filter: {} · {} matching line(s)", app.log_search_query, matches.len()),
+            Style::default().fg(PALETTE.muted),
+        )));
+        lines.push(Line::default());
+        if matches.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "No log entries match this filter.",
+                Style::default().fg(PALETTE.muted),
+            )));
+        } else {
+            lines.extend(matches.iter().map(|entry| {
+                Line::from(Span::styled((*entry).clone(), Style::default().fg(PALETTE.ink)))
+            }));
+        }
+    }
+    Text::from(lines)
+}
+
+fn draw_stop_all_confirmation(frame: &mut Frame, area: Rect, app: &App) {
+    if !app.show_stop_all_confirmation {
+        return;
+    }
+    let rect = centered(area, 60, 9);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(PALETTE.line))
+        .style(Style::default().bg(PALETTE.bg));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let title_area = Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), 1);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "Stop all active operations?",
+            Style::default()
+                .fg(PALETTE.ink)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::default().bg(PALETTE.bg)),
+        title_area,
+    );
+    let actions_y = inner.y + inner.height.saturating_sub(1);
+    let cancel_selected = !app.stop_all_confirmation_confirm;
+    let confirm_selected = app.stop_all_confirmation_confirm;
+    let cancel_style = if cancel_selected {
+        Style::default()
+            .fg(PALETTE.ink)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(PALETTE.muted)
+    };
+    let confirm_style = if confirm_selected {
+        Style::default()
+            .fg(PALETTE.red)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else {
+        Style::default().fg(PALETTE.red)
+    };
+    let cancel_area = Rect::new(inner.x + 1, actions_y, 12.min(inner.width), 1);
+    frame.render_widget(
+        Paragraph::new(Span::styled("Cancel", cancel_style)).style(Style::default().bg(PALETTE.bg)),
+        cancel_area,
+    );
+    let confirm_width = 12u16.min(inner.width);
+    let confirm_area = Rect::new(
+        inner.x + inner.width.saturating_sub(confirm_width + 1),
+        actions_y,
+        confirm_width,
+        1,
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled("Confirm stop", confirm_style))
+            .alignment(Alignment::Right)
+            .style(Style::default().bg(PALETTE.bg)),
+        confirm_area,
+    );
 }
 
 fn audit_text(app: &App) -> Text<'static> {
@@ -1371,6 +1746,23 @@ pub(crate) fn mock_panel_text(panel: MockPanel, snapshot: &LbeSnapshot) -> Text<
                 "Open /activity after an authoritative event is received.".to_owned(),
             ],
         ),
+        MockPanel::Context => {
+            let model = snapshot.selected_model.as_ref();
+            let id = model.map(|m| m.model_id.as_str())
+                .or_else(|| snapshot.session_context.as_ref()?.data.session.provider_model.as_deref())
+                .unwrap_or("—");
+            let limit = model.and_then(|m| snapshot.models.iter()
+                .find(|d| d.provider_id == m.provider_id && d.model_id == m.model_id))
+                .and_then(|d| d.context_window)
+                .map(|n| n.to_string()).unwrap_or_else(|| "—".to_owned());
+            ("Context usage", vec![
+                format!("Model          {id}"),
+                "Input tokens   —".to_owned(),
+                "Output tokens  —".to_owned(),
+                format!("Context limit  {limit}"),
+                "— indicates data unavailable from the runtime".to_owned(),
+            ])
+        }
         MockPanel::Account => (
             "Account",
             vec![
@@ -1394,7 +1786,27 @@ pub(crate) fn mock_panel_text(panel: MockPanel, snapshot: &LbeSnapshot) -> Text<
                     local
                 )
             }));
-            ("Providers", rows)
+            let title = "Provider and model";
+            let mut rows = vec![
+                panel_kv_string("Connection status", "Disconnected"),
+                panel_kv_string("Provider", "Select provider"),
+                panel_kv_string("Model", "Select model"),
+                panel_kv_string("Refresh catalog", "Ctrl+R"),
+            ];
+            if !snapshot.providers.is_empty() {
+                rows.push(String::new());
+                rows.extend(snapshot.providers.iter().map(|provider| {
+                    let local = if provider.is_local { " · LOCAL" } else { "" };
+                    format!(
+                        "{}  {} · {}{}",
+                        provider.provider_id.label(),
+                        provider.auth_state.label(),
+                        provider.health.label(),
+                        local
+                    )
+                }));
+            }
+            (title, rows)
         }
         MockPanel::Model => {
             let mut rows = vec![
@@ -1456,61 +1868,25 @@ pub(crate) fn mock_panel_text(panel: MockPanel, snapshot: &LbeSnapshot) -> Text<
             ],
         ),
         MockPanel::Session => {
-            let lineage = &snapshot.lineage;
-            let parent = lineage.parent_session_id.as_deref().unwrap_or("none");
-            let connected = snapshot.connection == RuntimeConnection::Connected;
-            let status = if connected {
-                format!(
-                    "{} · authoritative Agent Wall projection",
-                    snapshot.connection.label()
-                )
+            let mut rows = vec![
+                "Search sessions".to_owned(),
+                panel_kv_string("Current workspace", workspace_selection_label(&snapshot.workspace_label)),
+            ];
+            if snapshot.sessions.is_empty() {
+                rows.push("No other sessions".to_owned());
             } else {
-                format!("{} · UI contract preview", snapshot.connection.label())
-            };
-            (
-                "Session",
-                vec![
-                    status,
+                rows.push(String::new());
+                rows.extend(snapshot.sessions.iter().take(5).map(|session| {
                     format!(
-                        "Session {}",
-                        snapshot.session_id.as_deref().unwrap_or("not attached")
-                    ),
-                    format!(
-                        "Workspace {}",
-                        snapshot.workspace_id.as_deref().unwrap_or("not attached")
-                    ),
-                    format!(
-                        "Root {} · parent {} · origin {}",
-                        lineage.root_session_id,
-                        parent,
-                        lineage.origin.label()
-                    ),
-                    format!("Known sessions {}", snapshot.sessions.len()),
-                    if snapshot.sessions.is_empty() {
-                        "No session summaries projected.".to_owned()
-                    } else {
-                        snapshot
-                            .sessions
-                            .iter()
-                            .take(5)
-                            .map(|session| {
-                                format!(
-                                    "  {} · {} · parent {}",
-                                    session.session_id,
-                                    session.status.label(),
-                                    session.parent_session_id.as_deref().unwrap_or("none")
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    },
-                    if connected {
-                        "Session identity is projected from the connected LBE runtime.".to_owned()
-                    } else {
-                        "No durable session owner is connected.".to_owned()
-                    },
-                ],
-            )
+                        "{} · {} · parent {}",
+                        session.session_id,
+                        session.status.label(),
+                        session.parent_session_id.as_deref().unwrap_or("none")
+                    )
+                }));
+            }
+            rows.push(panel_kv_string("New session", "Ctrl+N"));
+            ("Sessions", rows)
         }
         MockPanel::Evidence => (
             "Evidence",
@@ -1671,11 +2047,13 @@ pub(crate) fn mock_panel_text(panel: MockPanel, snapshot: &LbeSnapshot) -> Text<
         }
         MockPanel::Changes => {
             let mut rows = vec![
-                "WORKSPACE CHANGES · PROJECTION ONLY".to_owned(),
-                "[c] compare checkpoint   [Esc] close".to_owned(),
-                String::new(),
+                panel_kv_string("Branch", "-"),
+                panel_kv_string("Staged changes", "-"),
+                panel_kv_string("Working tree", "-"),
+                "Select a file to compare its revisions".to_owned(),
             ];
             if let Some(checkpoint) = &snapshot.latest_checkpoint {
+                rows.push(String::new());
                 rows.push(format!(
                     "checkpoint {} · revision {} · {} file(s)",
                     checkpoint.checkpoint_id,
@@ -1688,10 +2066,8 @@ pub(crate) fn mock_panel_text(panel: MockPanel, snapshot: &LbeSnapshot) -> Text<
                         .iter()
                         .map(|path| format!("[changed] {path}")),
                 );
-            } else {
-                rows.push("No authoritative workspace changes projected.".to_owned());
             }
-            ("Workspace Changes", rows)
+            ("Workspace changes", rows)
         }
         MockPanel::Doctor => {
             let mut rows = vec![
@@ -1776,48 +2152,64 @@ pub(crate) fn mock_panel_text_for_app(panel: MockPanel, app: &App) -> Text<'stat
         MockPanel::Provider => provider_panel_text(app),
         MockPanel::Model => model_picker_text(app),
         MockPanel::Mcp => mcp_panel_text(app),
-        MockPanel::Session if !app.snapshot.sessions.is_empty() => {
-            let mut lines = vec![Line::from(Span::styled(
-                "Sessions",
-                Style::default()
-                    .fg(PALETTE.ink)
-                    .add_modifier(Modifier::BOLD),
-            ))];
-            lines.push(Line::from(Span::styled(
-                "↑↓ choose session · Enter resume · Esc close",
-                Style::default().fg(PALETTE.amber),
-            )));
+        MockPanel::Session => {
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    "Sessions",
+                    Style::default()
+                        .fg(PALETTE.ink)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    "Search sessions",
+                    Style::default().fg(PALETTE.muted),
+                )),
+                Line::default(),
+                panel_key_value(
+                    "Current workspace",
+                    workspace_selection_label(&app.snapshot.workspace_label),
+                ),
+            ];
+            if app.snapshot.sessions.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "No other sessions",
+                    Style::default().fg(PALETTE.muted),
+                )));
+            } else {
+                lines.push(Line::default());
+                lines.extend(
+                    app.snapshot
+                        .sessions
+                        .iter()
+                        .enumerate()
+                        .map(|(index, session)| {
+                            let marker = if index == app.session_picker_index {
+                                "[>]"
+                            } else {
+                                "[ ]"
+                            };
+                            let style = if index == app.session_picker_index {
+                                Style::default()
+                                    .fg(PALETTE.bg)
+                                    .bg(PALETTE.amber)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(PALETTE.ink)
+                            };
+                            Line::from(Span::styled(
+                                format!(
+                                    "{marker} {} · {} · parent {}",
+                                    session.session_id,
+                                    session.status.label(),
+                                    session.parent_session_id.as_deref().unwrap_or("none")
+                                ),
+                                style,
+                            ))
+                        }),
+                );
+            }
             lines.push(Line::default());
-            lines.extend(
-                app.snapshot
-                    .sessions
-                    .iter()
-                    .enumerate()
-                    .map(|(index, session)| {
-                        let marker = if index == app.session_picker_index {
-                            "[>]"
-                        } else {
-                            "[ ]"
-                        };
-                        let style = if index == app.session_picker_index {
-                            Style::default()
-                                .fg(PALETTE.bg)
-                                .bg(PALETTE.amber)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(PALETTE.ink)
-                        };
-                        Line::from(Span::styled(
-                            format!(
-                                "{marker} {} · {} · parent {}",
-                                session.session_id,
-                                session.status.label(),
-                                session.parent_session_id.as_deref().unwrap_or("none")
-                            ),
-                            style,
-                        ))
-                    }),
-            );
+            lines.push(panel_key_value("New session", "Ctrl+N"));
             Text::from(lines)
         }
         MockPanel::Account => {
@@ -2065,17 +2457,60 @@ pub(crate) fn mock_panel_text_for_app(panel: MockPanel, app: &App) -> Text<'stat
             Text::from(lines)
         }
         MockPanel::Changes => {
-            let mut lines = vec![Line::from(Span::styled(
-                "Workspace Changes",
-                Style::default()
-                    .fg(PALETTE.ink)
-                    .add_modifier(Modifier::BOLD),
-            ))];
-            lines.push(Line::from(Span::styled(
-                "[c] compare checkpoint   [Esc] close",
-                Style::default().fg(PALETTE.faint),
-            )));
+            let mut branch = "-".to_owned();
+            let mut staged = "-".to_owned();
+            let mut working = "-".to_owned();
+            let mut staged_rows: Vec<String> = Vec::new();
+            let mut working_rows: Vec<String> = Vec::new();
+            if let Some(ctx) = &app.snapshot.session_context {
+                let ws = &ctx.data.workspace;
+                branch = if ws.branch.trim().is_empty() {
+                    "-".to_owned()
+                } else {
+                    ws.branch.clone()
+                };
+                for column in [0usize, 1usize] {
+                    let rows: Vec<String> = ws
+                        .status_short
+                        .iter()
+                        .filter(|row| {
+                            let code = row.as_bytes().get(column).copied().unwrap_or(b' ');
+                            code != b' ' && code != b'!' && (column == 1 || code != b'?')
+                        })
+                        .cloned()
+                        .collect();
+                    if column == 0 {
+                        staged = rows.len().to_string();
+                        staged_rows = rows;
+                    } else {
+                        working = rows.len().to_string();
+                        working_rows = rows;
+                    }
+                }
+            }
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    "Workspace changes",
+                    Style::default()
+                        .fg(PALETTE.ink)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                panel_key_value("Branch", branch),
+                panel_key_value("Staged changes", staged),
+                panel_key_value("Working tree", working),
+                Line::from(Span::styled(
+                    "Select a file to compare its revisions",
+                    Style::default().fg(PALETTE.muted),
+                )),
+            ];
+            for row in staged_rows.into_iter().chain(working_rows.into_iter()) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {row}"),
+                    Style::default().fg(PALETTE.muted),
+                )));
+            }
             if let Some(checkpoint) = &app.snapshot.latest_checkpoint {
+                lines.push(Line::default());
                 lines.push(Line::from(format!(
                     "checkpoint {} · revision {} · {} file(s)",
                     checkpoint.checkpoint_id,
@@ -2088,11 +2523,6 @@ pub(crate) fn mock_panel_text_for_app(panel: MockPanel, app: &App) -> Text<'stat
                         Style::default().fg(PALETTE.muted),
                     ))
                 }));
-            } else {
-                lines.push(Line::from(Span::styled(
-                    "No authoritative workspace changes projected.",
-                    Style::default().fg(PALETTE.muted),
-                )));
             }
             if let Some(patch) = &app.workspace_patch {
                 lines.push(Line::default());
@@ -2166,42 +2596,131 @@ pub(crate) fn mock_panel_text_for_app(panel: MockPanel, app: &App) -> Text<'stat
             }
             Text::from(lines)
         }
+        MockPanel::Status => status_panel_text(app),
+        MockPanel::Doctor => doctor_panel_text(app),
         _ => mock_panel_text(panel, &app.snapshot),
     }
 }
 
-fn provider_panel_text(app: &App) -> Text<'static> {
-    let mut lines = vec![Line::from(Span::styled(
-        "Providers",
-        Style::default()
-            .fg(PALETTE.ink)
-            .add_modifier(Modifier::BOLD),
-    ))];
-    let connected = app.snapshot.connection == RuntimeConnection::Connected;
-    lines.push(Line::from(format!(
-        "{} · {}",
-        app.snapshot.connection.label(),
-        if connected {
-            "authoritative LBE provider projection"
-        } else {
-            "provider projection unavailable"
-        }
-    )));
+fn status_panel_text(app: &App) -> Text<'static> {
+    let snapshot = &app.snapshot;
+    if snapshot.connection != RuntimeConnection::Connected {
+        return mock_panel_text(MockPanel::Status, snapshot);
+    }
+    let runtime_label = snapshot.runtime_id.as_deref().unwrap_or("local runtime");
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Status",
+            Style::default()
+                .fg(PALETTE.ink)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::default(),
+        Line::from(format!(
+            "{} · {} · attached clients {}",
+            snapshot.connection.label(),
+            snapshot.runtime_mode.label(),
+            snapshot.attached_client_count
+        )),
+        Line::from(format!("Runtime: {runtime_label}")),
+        Line::from(format!(
+            "Session: {} · {} · turn {}",
+            snapshot.session_id.as_deref().unwrap_or("none"),
+            snapshot.session_state.label(),
+            snapshot.turn_id.as_deref().unwrap_or("none")
+        )),
+        Line::from(format!(
+            "Mode: {} · compaction {} · retry {}/{} · timeout {}/{}s",
+            snapshot.active_mode.label(),
+            snapshot.compaction_state.label(),
+            snapshot.retry_count,
+            snapshot.retry_limit,
+            snapshot.elapsed_seconds,
+            snapshot.timeout_seconds
+        )),
+    ];
+    if let Some(execution_id) = snapshot.active_execution_id.as_deref() {
+        lines.push(Line::from(format!("Active execution: {execution_id}")));
+    }
     lines.push(Line::from(Span::styled(
-        "Provider identity, health, authentication, and model data remain LBE-owned.",
+        "Live values projected from the attached LBE runtime.",
         Style::default().fg(PALETTE.faint),
     )));
-    lines.push(Line::from(Span::styled(
-        "↑↓ choose provider · Enter validate · Esc close",
-        Style::default().fg(PALETTE.amber),
-    )));
     lines.push(Line::default());
-    if app.snapshot.providers.is_empty() {
+    lines.push(Line::from(Span::styled(
+        "Esc closes this view",
+        Style::default().fg(PALETTE.faint),
+    )));
+    Text::from(lines)
+}
+
+fn doctor_panel_text(app: &App) -> Text<'static> {
+    let snapshot = &app.snapshot;
+    if snapshot.connection != RuntimeConnection::Connected {
+        return mock_panel_text(MockPanel::Doctor, snapshot);
+    }
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Doctor",
+            Style::default()
+                .fg(PALETTE.ink)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::default(),
+        Line::from(format!(
+            "{} · authoritative LBE runtime diagnostics",
+            snapshot.connection.label()
+        )),
+    ];
+    if snapshot.diagnostics.is_empty() {
         lines.push(Line::from(Span::styled(
-            "No provider catalog projected.",
+            "No diagnostics projected.",
             Style::default().fg(PALETTE.muted),
         )));
     } else {
+        lines.extend(snapshot.diagnostics.iter().map(|check| {
+            let remediation = if check.remediation_available {
+                " · remediation available"
+            } else {
+                ""
+            };
+            Line::from(format!(
+                "{}  {} · {} · {}{}",
+                check.status.label(),
+                check.category,
+                check.id,
+                check.message,
+                remediation
+            ))
+        }));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "Esc closes this view",
+        Style::default().fg(PALETTE.faint),
+    )));
+    Text::from(lines)
+}
+
+fn provider_panel_text(app: &App) -> Text<'static> {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Provider and model",
+            Style::default()
+                .fg(PALETTE.ink)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::default(),
+        panel_key_value(
+            "Connection status",
+            connection_status_label(app.snapshot.connection),
+        ),
+        panel_key_value("Provider", provider_label(app)),
+        panel_key_value("Model", model_label(app)),
+        panel_key_value("Refresh catalog", "Ctrl+R"),
+    ];
+    if !app.snapshot.providers.is_empty() {
+        lines.push(Line::default());
         lines.extend(
             app.snapshot
                 .providers
@@ -2245,14 +2764,17 @@ fn mcp_panel_text(app: &App) -> Text<'static> {
             .fg(PALETTE.ink)
             .add_modifier(Modifier::BOLD),
     ))];
+    let has_projection = app.mcp_schema_version > 0 || !app.mcp_integrations.is_empty();
+    let status = if app.snapshot.connection == RuntimeConnection::Connected {
+        "CONNECTED · authoritative LBE MCP projection"
+    } else if has_projection {
+        "REGISTRY · authoritative LBE MCP projection"
+    } else {
+        "MCP registry unavailable"
+    };
     lines.push(Line::from(format!(
         "{} · registry schema v{} · metadata-only projection",
-        if app.snapshot.connection == RuntimeConnection::Connected {
-            "CONNECTED · authoritative LBE MCP projection"
-        } else {
-            "MCP registry unavailable"
-        },
-        app.mcp_schema_version
+        status, app.mcp_schema_version
     )));
     lines.push(Line::from(Span::styled(
         "No MCP transport, execution, or authorization state is retained here.",
@@ -2442,39 +2964,44 @@ fn welcome_text(app: &App, wide: bool) -> Text<'static> {
 fn transcript_text(app: &App) -> Text<'static> {
     let mut lines = Vec::new();
     for entry in &app.transcript {
-        let line = if let Some(task) = entry.strip_prefix("you") {
-            Line::from(vec![
-                Span::styled("• ", Style::default().fg(PALETTE.red)),
-                Span::styled(
-                    task.trim_start().to_owned(),
-                    Style::default().fg(PALETTE.red),
-                ),
-            ])
+        if let Some(task) = entry.strip_prefix("you") {
+            for (index, part) in task.trim_start().split('\n').enumerate() {
+                let prefix = if index == 0 { "• " } else { "│ " };
+                lines.push(Line::from(vec![
+                    Span::styled(prefix, Style::default().fg(PALETTE.red)),
+                    Span::styled(
+                        part.trim_end_matches('\r').to_owned(),
+                        Style::default().fg(PALETTE.red),
+                    ),
+                ]));
+            }
         } else if let Some(text) = entry.strip_prefix("lbe agent") {
-            Line::from(vec![
-                Span::styled(".... ", Style::default().fg(PALETTE.muted)),
-                Span::styled(
-                    text.trim_start().to_owned(),
-                    Style::default().fg(PALETTE.ink),
-                ),
-            ])
+            for (index, part) in text.trim_start().split('\n').enumerate() {
+                let prefix = if index == 0 { ".... " } else { "│ " };
+                lines.push(Line::from(vec![
+                    Span::styled(prefix, Style::default().fg(PALETTE.muted)),
+                    Span::styled(
+                        part.trim_end_matches('\r').to_owned(),
+                        Style::default().fg(PALETTE.ink),
+                    ),
+                ]));
+            }
         } else if entry.contains("PASS") {
-            Line::from(Span::styled(
+            lines.push(Line::from(Span::styled(
                 entry.clone(),
                 Style::default().fg(PALETTE.green),
-            ))
+            )));
         } else if entry.contains("REJECTED") {
-            Line::from(Span::styled(
+            lines.push(Line::from(Span::styled(
                 entry.clone(),
                 Style::default().fg(PALETTE.amber),
-            ))
+            )));
         } else {
-            Line::from(Span::styled(
+            lines.push(Line::from(Span::styled(
                 entry.clone(),
                 Style::default().fg(PALETTE.ink),
-            ))
-        };
-        lines.push(line);
+            )));
+        }
         lines.push(Line::default());
     }
     Text::from(lines)

@@ -5,7 +5,8 @@
 ```text
 PRODUCT                         = LBE
 RUNTIME / GOVERNANCE AUTHORITY  = LBE Persistent Agent Wall
-CANONICAL VISIBLE PRODUCT UI     = LBE-owned Rust/Ratatui
+CANONICAL VISIBLE PRODUCT UI     = LBE-owned Python terminal client (`lbe` -> terminal_ui/terminal_ide)
+THIS PACKAGE'S RUST CLIENT       = standalone design/verification client (not canonical/installed)
 HTML / REACT                     = visual + interaction contract/reference
 CLINE                            = headless reasoning/provider/model/continuation mechanics only
 ```
@@ -18,9 +19,12 @@ and response-composition mechanics behind LBE. It is not the visible product UI
 and must not become a second session, authorization, execution, receipt/evidence,
 persistence, or completion owner.
 
-The Rust/Ratatui client in this repository is the canonical visible LBE terminal
-implementation by explicit product-owner decision dated 2026-09-18. Its source or
-tests still do not prove installed/runtime acceptance by themselves.
+The Rust/Ratatui client in this repository is a separate standalone/design-verification
+package. The earlier 2026-09-18 local claim that it is the canonical visible product
+UI is superseded by the dated 2026-10-10 product-owner supersession recorded in
+`docs/LBE_PRODUCT_SOURCE_OF_TRUTH.md`; see `docs/TERMINAL_CLIENT_BOUNDARY.md` in the
+canonical runtime workspace. Its source or tests still do not prove installed/runtime
+acceptance by themselves, and changes here stay isolated unless deliberately ported.
 
 ## Current source-truth rule
 
@@ -231,9 +235,11 @@ LBE terminal
 
 No layer in the client may bypass or recreate LBE authority.
 
-## Canonical Rust/Ratatui product client
+## Standalone Rust/Ratatui design-verification client
 
-This repository still contains the Rust/Ratatui reference client.
+This repository still contains the Rust/Ratatui reference/design-verification
+client. It is not the canonical/installed product surface; see the boundary
+note above and `docs/TERMINAL_CLIENT_BOUNDARY.md` in the canonical workspace.
 
 ```text
 cargo run --bin lbe
